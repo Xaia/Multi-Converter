@@ -1,10 +1,10 @@
 # Plan: Multi-Converter Tool for Video & Images
 
-A modern desktop app built with **Python** (using CustomTkinter for GUI) that wraps **FFmpeg**, **OpenImageIO**, and **OpenColorIO** for professional-grade video and image conversion with color management, HDR support, and ACES workflows.
+A modern desktop app built with **Python** (using PyQt6 for GUI) that wraps **FFmpeg**, **OpenImageIO**, and **OpenColorIO** for professional-grade video and image conversion with color management, HDR support, and ACES workflows.
 
 ## Steps
 
-1. **Set up Python project** with virtual environment, install dependencies (customtkinter, ffmpeg-python, opencolorio, PyOpenImageIO, pillow, tkinterdnd2).
+1. **Set up Python project** with virtual environment, install dependencies (PyQt6, ffmpeg-python, opencolorio, pillow, numpy, pyperclip). Note: OpenImageIO Python bindings are available from system build.
 
 2. **Implement video conversion module** using ffmpeg-python for encode/decode to/from MP4, WebM with codecs (H.264, H.265, VP9, AV1) and different quality options (CRF presets, bitrate control).
 
@@ -28,7 +28,7 @@ A modern desktop app built with **Python** (using CustomTkinter for GUI) that wr
 
 ## Further Considerations
 
-1. **GUI framework?** CustomTkinter (modern, easy) / PyQt6 (powerful) / Tkinter (built-in) — recommend **CustomTkinter** for clean, minimalistic UI with drag-and-drop support.
+1. **GUI framework?** PyQt6 (powerful, modern) / CustomTkinter (easy) / Tkinter (built-in) — recommend **PyQt6** for clean, minimalistic UI with excellent drag-and-drop support.
 
 2. **OIIO/OCIO integration approach?** Direct Python bindings (PyOpenImageIO, PyOpenColorIO) — already available, no compilation needed.
 
