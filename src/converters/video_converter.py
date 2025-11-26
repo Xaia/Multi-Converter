@@ -1,0 +1,289 @@
+"""
+Multi-Converter - Video Converter Module
+"""
+import subprocess
+import os
+import json
+from pathlib import Path
+from typing import Optional, Callable
+from dataclasses import dataclass
+
+
+@dataclass
+class VideoSettings:
+    """Video conversion settings."""
+    container: str = "mp4"
+    codec: str = "libx264"
+    audio_codec: str = "aac"
+    quality_mode: str = "crf"
+    crf: int = 23
+    bitrate: int = 5000
+    preset: str = "medium"
+    resolution: Optional[str] = None
+    fps: Optional[str] = None
+    hw_accel: str = "none"
+    output_path: str = ""
+    suffix: str = "_converted"
+
+
+class VideoConverter:
+    """Video conversion using FFmpeg."""
+    
+    # Codec mappings
+    CODECS = {
+        "H.264 (libx264)": "libx264",
+        "H.265 (libx265)": "libx265",
+        "VP9": "libvpx-vp9",
+        "AV1 (libaom)": "libaom-av1",
+        "AV1 (SVT-AV1)": "libsvtav1",
+    }
+    
+    AUDIO_CODECS = {
+        "AAC": "aac",
+        "Opus": "libopus",
+        "MP3": "libmp3lame",
+        "Copy": "copy",
+        "No Audio": None,
+    }
+    
+    CONTAINERS = {
+        "MP4": "mp4",
+        "WebM": "webm",
+        "MKV": "mkv",
+        "MOV": "mov",
+        "AVI": "avi",
+    }
+    
+    RESOLUTIONS = {
+        "4K (3840x2160)": (3840, 2160),
+        "1440p (2560x1440)": (2560, 1440),
+        "1080p (1920x1080)": (1920, 1080),
+        "720p (1280x720)": (1280, 720),
+        "480p (854x480)": (854, 480),
+    }
+    
+    HW_ENCODERS = {
+        "None (CPU)": None,
+        "NVIDIA NVENC": {
+            "H.264 (libx264)": "h264_nvenc",
+            "H.265 (libx265)": "hevc_nvenc",
+        },
+        "AMD AMF": {
+            "H.264 (libx264)": "h264_amf",
+            "H.265 (libx265)": "hevc_amf",
+        },
+        "Intel QSV": {
+            "H.264 (libx264)": "h264_qsv",
+            "H.265 (libx265)": "hevc_qsv",
+        },
+        "VAAPI": {
+            "H.264 (libx264)": "h264_vaapi",
+            "H.265 (libx265)": "hevc_vaapi",
+        },
+    }
+    
+    def __init__(self):
+        self.ffmpeg_path = "ffmpeg"
+        self.ffprobe_path = "ffprobe"
+    
+    def get_media_info(self, input_path: str) -> dict:
+        """Get media information using ffprobe."""
+        cmd = [
+            self.ffprobe_path,
+            "-v", "quiet",
+            "-print_format", "json",
+            "-show_format",
+            "-show_streams",
+            input_path
+        ]
+        
+        try:
+            result = subprocess.run(cmd, capture_output=True, text=True, check=True)
+            return json.loads(result.stdout)
+        except (subprocess.CalledProcessError, json.JSONDecodeError) as e:
+            return {"error": str(e)}
+    
+    def build_ffmpeg_command(self, input_path: str, output_path: str, settings: dict) -> list:
+        """Build FFmpeg command from settings."""
+        cmd = [self.ffmpeg_path, "-y", "-i", input_path]
+        
+        # Get codec
+        codec_name = settings.get("codec", "H.264 (libx264)")
+        codec = self.CODECS.get(codec_name, "libx264")
+        
+        # Check for hardware encoder
+        hw_accel = settings.get("hw_accel", "None (CPU)")
+        if hw_accel != "None (CPU)" and hw_accel in self.HW_ENCODERS:
+            hw_encoders = self.HW_ENCODERS[hw_accel]
+            if hw_encoders and codec_name in hw_encoders:
+                codec = hw_encoders[codec_name]
+                # Add hw accel input options
+                if "nvenc" in codec:
+                    cmd.insert(1, "-hwaccel")
+                    cmd.insert(2, "cuda")
+                elif "vaapi" in codec:
+                    cmd.insert(1, "-hwaccel")
+                    cmd.insert(2, "vaapi")
+                    cmd.insert(3, "-hwaccel_device")
+                    cmd.insert(4, "/dev/dri/renderD128")
+        
+        # Video codec
+        cmd.extend(["-c:v", codec])
+        
+        # Quality settings
+        quality_mode = settings.get("quality_mode", "CRF (Constant Quality)")
+        
+        if "CRF" in quality_mode:
+            crf = settings.get("crf", 23)
+            if codec in ["libx264", "libx265"]:
+                cmd.extend(["-crf", str(crf)])
+            elif codec == "libvpx-vp9":
+                cmd.extend(["-crf", str(crf), "-b:v", "0"])
+            elif codec in ["libaom-av1", "libsvtav1"]:
+                cmd.extend(["-crf", str(crf)])
+        else:
+            bitrate = settings.get("bitrate", 5000)
+            cmd.extend(["-b:v", f"{bitrate}k"])
+        
+        # Preset (for x264/x265)
+        preset = settings.get("preset", "medium")
+        if codec in ["libx264", "libx265"]:
+            cmd.extend(["-preset", preset])
+        elif codec == "libsvtav1":
+            # SVT-AV1 uses different preset numbering
+            preset_map = {"ultrafast": "12", "veryfast": "10", "fast": "8", "medium": "6", "slow": "4", "veryslow": "2"}
+            cmd.extend(["-preset", preset_map.get(preset, "6")])
+        
+        # Resolution
+        resolution = settings.get("resolution", "Original")
+        if resolution != "Original" and resolution in self.RESOLUTIONS:
+            width, height = self.RESOLUTIONS[resolution]
+            cmd.extend(["-vf", f"scale={width}:{height}:force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2"])
+        
+        # Frame rate
+        fps = settings.get("fps", "Original")
+        if fps != "Original":
+            cmd.extend(["-r", fps])
+        
+        # Audio codec
+        audio_codec_name = settings.get("audio_codec", "AAC")
+        audio_codec = self.AUDIO_CODECS.get(audio_codec_name)
+        
+        if audio_codec is None:
+            cmd.extend(["-an"])  # No audio
+        else:
+            cmd.extend(["-c:a", audio_codec])
+            if audio_codec == "aac":
+                cmd.extend(["-b:a", "192k"])
+            elif audio_codec == "libopus":
+                cmd.extend(["-b:a", "128k"])
+        
+        # Container-specific options
+        container = settings.get("container", "MP4").lower()
+        if container == "mp4":
+            cmd.extend(["-movflags", "+faststart"])
+        
+        # Output
+        cmd.append(output_path)
+        
+        return cmd
+    
+    def convert(self, input_path: str, settings: dict, 
+                progress_callback: Optional[Callable[[float, str], None]] = None) -> dict:
+        """
+        Convert a video file.
+        
+        Args:
+            input_path: Path to input video
+            settings: Conversion settings dict
+            progress_callback: Callback(progress: 0-100, status: str)
+        
+        Returns:
+            dict with 'success', 'output_path', 'error' keys
+        """
+        # Build output path
+        input_file = Path(input_path)
+        output_dir = settings.get("output_path") or str(input_file.parent)
+        suffix = settings.get("suffix", "_converted")
+        container = self.CONTAINERS.get(settings.get("container", "MP4"), "mp4")
+        
+        output_name = f"{input_file.stem}{suffix}.{container}"
+        output_path = os.path.join(output_dir, output_name)
+        
+        # Get duration for progress
+        media_info = self.get_media_info(input_path)
+        duration = 0
+        try:
+            duration = float(media_info.get("format", {}).get("duration", 0))
+        except (ValueError, TypeError):
+            duration = 0
+        
+        # Build command
+        cmd = self.build_ffmpeg_command(input_path, output_path, settings)
+        
+        if progress_callback:
+            progress_callback(0, f"Starting conversion: {input_file.name}")
+        
+        try:
+            # Run with progress parsing
+            process = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                universal_newlines=True
+            )
+            
+            stderr_output = []
+            for line in process.stderr:
+                stderr_output.append(line)
+                
+                # Parse progress from FFmpeg output
+                if "time=" in line and duration > 0:
+                    try:
+                        time_str = line.split("time=")[1].split()[0]
+                        parts = time_str.split(":")
+                        if len(parts) == 3:
+                            current_time = float(parts[0]) * 3600 + float(parts[1]) * 60 + float(parts[2])
+                            progress = min(100, (current_time / duration) * 100)
+                            if progress_callback:
+                                progress_callback(progress, f"Converting: {progress:.1f}%")
+                    except (IndexError, ValueError):
+                        pass
+            
+            process.wait()
+            
+            if process.returncode == 0:
+                if progress_callback:
+                    progress_callback(100, "Conversion complete!")
+                return {"success": True, "output_path": output_path, "error": None}
+            else:
+                error_msg = "".join(stderr_output[-10:])  # Last 10 lines
+                return {"success": False, "output_path": None, "error": error_msg}
+                
+        except Exception as e:
+            return {"success": False, "output_path": None, "error": str(e)}
+    
+    def get_available_hw_encoders(self) -> list:
+        """Check which hardware encoders are available."""
+        available = ["None (CPU)"]
+        
+        try:
+            result = subprocess.run(
+                [self.ffmpeg_path, "-encoders"],
+                capture_output=True, text=True
+            )
+            output = result.stdout
+            
+            if "h264_nvenc" in output:
+                available.append("NVIDIA NVENC")
+            if "h264_amf" in output:
+                available.append("AMD AMF")
+            if "h264_qsv" in output:
+                available.append("Intel QSV")
+            if "h264_vaapi" in output:
+                available.append("VAAPI")
+                
+        except Exception:
+            pass
+        
+        return available

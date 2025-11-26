@@ -1,0 +1,9 @@
+# Multi-Converter Dependencies
+PyQt6>=6.5.0
+ffmpeg-python>=0.2.0
+pillow>=10.0.0
+numpy>=1.24.0
+pyperclip>=1.8.0
+
+# Note: OpenImageIO and OpenColorIO Python bindings
+# are provided by system builds, not pip packages
