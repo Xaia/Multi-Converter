@@ -13,6 +13,30 @@ from PyQt6.QtCore import Qt
 class ConversionPanel(QWidget):
     """Panel for conversion settings (video or image)."""
     
+    # Compatibility rules: container -> (supported video codecs, supported audio codecs)
+    CONTAINER_COMPAT = {
+        "MP4": {
+            "video": ["H.264 (libx264)", "H.265 (libx265)", "AV1 (libaom)", "AV1 (SVT-AV1)"],
+            "audio": ["AAC", "MP3", "Copy", "No Audio"],
+        },
+        "WebM": {
+            "video": ["VP9", "AV1 (libaom)", "AV1 (SVT-AV1)"],
+            "audio": ["Opus", "Copy", "No Audio"],
+        },
+        "MKV": {
+            "video": ["H.264 (libx264)", "H.265 (libx265)", "VP9", "AV1 (libaom)", "AV1 (SVT-AV1)"],
+            "audio": ["AAC", "Opus", "MP3", "Copy", "No Audio"],
+        },
+        "MOV": {
+            "video": ["H.264 (libx264)", "H.265 (libx265)"],
+            "audio": ["AAC", "MP3", "Copy", "No Audio"],
+        },
+        "AVI": {
+            "video": ["H.264 (libx264)"],
+            "audio": ["MP3", "Copy", "No Audio"],
+        },
+    }
+    
     def __init__(self, mode: str = "video"):
         super().__init__()
         self.mode = mode
@@ -56,6 +80,7 @@ class ConversionPanel(QWidget):
         
         self.container_combo = QComboBox()
         self.container_combo.addItems(["MP4", "WebM", "MKV", "MOV", "AVI"])
+        self.container_combo.currentTextChanged.connect(self.on_container_changed)
         format_layout.addRow("Container:", self.container_combo)
         
         self.codec_combo = QComboBox()
@@ -67,6 +92,9 @@ class ConversionPanel(QWidget):
         format_layout.addRow("Audio Codec:", self.audio_codec_combo)
         
         layout.addWidget(format_group)
+        
+        # Apply initial compatibility filter
+        self.on_container_changed(self.container_combo.currentText())
         
         # Quality group
         quality_group = QGroupBox("Quality Settings")
@@ -326,6 +354,37 @@ class ConversionPanel(QWidget):
             self.bit_depth_combo.addItems(["8-bit"])
         else:
             self.bit_depth_combo.addItems(["8-bit", "16-bit Integer"])
+    
+    def on_container_changed(self, container: str):
+        """Update codec options based on selected container."""
+        if container not in self.CONTAINER_COMPAT:
+            return
+        
+        compat = self.CONTAINER_COMPAT[container]
+        
+        # Save current selections
+        current_video = self.codec_combo.currentText()
+        current_audio = self.audio_codec_combo.currentText()
+        
+        # Update video codec options
+        self.codec_combo.blockSignals(True)
+        self.codec_combo.clear()
+        self.codec_combo.addItems(compat["video"])
+        
+        # Restore selection if compatible, otherwise use first option
+        if current_video in compat["video"]:
+            self.codec_combo.setCurrentText(current_video)
+        self.codec_combo.blockSignals(False)
+        
+        # Update audio codec options
+        self.audio_codec_combo.blockSignals(True)
+        self.audio_codec_combo.clear()
+        self.audio_codec_combo.addItems(compat["audio"])
+        
+        # Restore selection if compatible, otherwise use first option
+        if current_audio in compat["audio"]:
+            self.audio_codec_combo.setCurrentText(current_audio)
+        self.audio_codec_combo.blockSignals(False)
     
     def apply_preset(self, preset: str):
         """Apply a quick preset."""

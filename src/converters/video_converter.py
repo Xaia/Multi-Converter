@@ -4,6 +4,7 @@ Multi-Converter - Video Converter Module
 import subprocess
 import os
 import json
+import time
 from pathlib import Path
 from typing import Optional, Callable
 from dataclasses import dataclass
@@ -149,10 +150,14 @@ class VideoConverter:
         preset = settings.get("preset", "medium")
         if codec in ["libx264", "libx265"]:
             cmd.extend(["-preset", preset])
+            cmd.extend(["-threads", "0"])  # Auto-detect threads
         elif codec == "libsvtav1":
             # SVT-AV1 uses different preset numbering
             preset_map = {"ultrafast": "12", "veryfast": "10", "fast": "8", "medium": "6", "slow": "4", "veryslow": "2"}
             cmd.extend(["-preset", preset_map.get(preset, "6")])
+        elif codec == "libvpx-vp9":
+            # VP9: Enable row-based multithreading for speed
+            cmd.extend(["-row-mt", "1", "-threads", "0"])
         
         # Resolution
         resolution = settings.get("resolution", "Original")
@@ -188,6 +193,22 @@ class VideoConverter:
         
         return cmd
     
+    def _format_time(self, seconds: float) -> str:
+        """Format seconds into human-readable time string."""
+        if seconds < 0:
+            return "--:--"
+        
+        hours = int(seconds // 3600)
+        minutes = int((seconds % 3600) // 60)
+        secs = int(seconds % 60)
+        
+        if hours > 0:
+            return f"{hours}h {minutes}m {secs}s"
+        elif minutes > 0:
+            return f"{minutes}m {secs}s"
+        else:
+            return f"{secs}s"
+    
     def convert(self, input_path: str, settings: dict, 
                 progress_callback: Optional[Callable[[float, str], None]] = None) -> dict:
         """
@@ -221,16 +242,25 @@ class VideoConverter:
         # Build command
         cmd = self.build_ffmpeg_command(input_path, output_path, settings)
         
+        # Add progress stats flag for better parsing
+        cmd.insert(1, "-stats")
+        
         if progress_callback:
             progress_callback(0, f"Starting conversion: {input_file.name}")
         
+        # Track timing
+        start_time = time.time()
+        last_progress_time = start_time
+        last_video_time = 0.0
+        
         try:
-            # Run with progress parsing
+            # Run with progress parsing - use PIPE for stderr only
             process = subprocess.Popen(
                 cmd,
-                stdout=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
                 stderr=subprocess.PIPE,
-                universal_newlines=True
+                universal_newlines=True,
+                bufsize=1  # Line buffered
             )
             
             stderr_output = []
@@ -243,19 +273,53 @@ class VideoConverter:
                         time_str = line.split("time=")[1].split()[0]
                         parts = time_str.split(":")
                         if len(parts) == 3:
-                            current_time = float(parts[0]) * 3600 + float(parts[1]) * 60 + float(parts[2])
-                            progress = min(100, (current_time / duration) * 100)
+                            current_video_time = float(parts[0]) * 3600 + float(parts[1]) * 60 + float(parts[2])
+                            progress = min(99.9, (current_video_time / duration) * 100)
+                            
+                            # Calculate time remaining
+                            current_real_time = time.time()
+                            elapsed = current_real_time - start_time
+                            
+                            # Calculate encoding speed and ETA
+                            if current_video_time > 0 and elapsed > 0.5:
+                                # Encoding speed (how much video time per real second)
+                                speed = current_video_time / elapsed
+                                remaining_video = duration - current_video_time
+                                
+                                if speed > 0:
+                                    eta_seconds = remaining_video / speed
+                                    eta_str = self._format_time(eta_seconds)
+                                    elapsed_str = self._format_time(elapsed)
+                                    status = f"Converting: {progress:.1f}% | ETA: {eta_str} | Elapsed: {elapsed_str}"
+                                else:
+                                    status = f"Converting: {progress:.1f}%"
+                            else:
+                                status = f"Converting: {progress:.1f}%"
+                            
                             if progress_callback:
-                                progress_callback(progress, f"Converting: {progress:.1f}%")
+                                progress_callback(progress, status)
+                            
+                            last_video_time = current_video_time
+                            last_progress_time = current_real_time
                     except (IndexError, ValueError):
                         pass
             
             process.wait()
             
+            # Calculate total elapsed time
+            total_elapsed = time.time() - start_time
+            elapsed_str = self._format_time(total_elapsed)
+            
             if process.returncode == 0:
                 if progress_callback:
-                    progress_callback(100, "Conversion complete!")
-                return {"success": True, "output_path": output_path, "error": None}
+                    progress_callback(100, f"✓ Complete! Time: {elapsed_str}")
+                return {
+                    "success": True, 
+                    "output_path": output_path, 
+                    "error": None,
+                    "elapsed_time": total_elapsed,
+                    "elapsed_str": elapsed_str
+                }
             else:
                 error_msg = "".join(stderr_output[-10:])  # Last 10 lines
                 return {"success": False, "output_path": None, "error": error_msg}
@@ -264,7 +328,7 @@ class VideoConverter:
             return {"success": False, "output_path": None, "error": str(e)}
     
     def get_available_hw_encoders(self) -> list:
-        """Check which hardware encoders are available."""
+        """Check which hardware encoders are available and working."""
         available = ["None (CPU)"]
         
         try:
@@ -274,16 +338,96 @@ class VideoConverter:
             )
             output = result.stdout
             
-            if "h264_nvenc" in output:
-                available.append("NVIDIA NVENC")
-            if "h264_amf" in output:
-                available.append("AMD AMF")
-            if "h264_qsv" in output:
-                available.append("Intel QSV")
-            if "h264_vaapi" in output:
-                available.append("VAAPI")
+            # Check for various hardware encoders
+            hw_checks = [
+                ("h264_nvenc", "NVIDIA NVENC"),
+                ("h264_amf", "AMD AMF"),
+                ("h264_qsv", "Intel QSV"),
+                ("h264_vaapi", "VAAPI"),
+            ]
+            
+            for encoder, name in hw_checks:
+                if encoder in output:
+                    # Verify encoder actually works with a quick test
+                    if self._test_hw_encoder(encoder):
+                        available.append(name)
+                        print(f"[GPU] {name} ({encoder}) is available and working")
+                    else:
+                        print(f"[GPU] {name} ({encoder}) listed but not functional")
                 
-        except Exception:
-            pass
+        except Exception as e:
+            print(f"[GPU] Error checking encoders: {e}")
         
         return available
+    
+    def _test_hw_encoder(self, encoder: str) -> bool:
+        """Test if a hardware encoder actually works."""
+        try:
+            # Quick test with null output - use larger size for HW encoders
+            result = subprocess.run(
+                [
+                    self.ffmpeg_path, "-y",
+                    "-f", "lavfi", "-i", "testsrc=duration=0.1:size=256x256:rate=30",
+                    "-c:v", encoder,
+                    "-f", "null", "-"
+                ],
+                capture_output=True, text=True, timeout=15
+            )
+            return result.returncode == 0
+        except Exception:
+            return False
+    
+    def get_hw_encoder_info(self) -> dict:
+        """Get detailed information about available hardware acceleration."""
+        info = {
+            "available_encoders": [],
+            "available_decoders": [],
+            "hwaccel_methods": []
+        }
+        
+        try:
+            # Check hardware acceleration methods
+            result = subprocess.run(
+                [self.ffmpeg_path, "-hwaccels"],
+                capture_output=True, text=True
+            )
+            if result.returncode == 0:
+                lines = result.stdout.strip().split('\n')
+                # Skip header line
+                info["hwaccel_methods"] = [l.strip() for l in lines[1:] if l.strip()]
+            
+            # Check encoders
+            result = subprocess.run(
+                [self.ffmpeg_path, "-encoders"],
+                capture_output=True, text=True
+            )
+            if result.returncode == 0:
+                output = result.stdout
+                hw_encoders = ["nvenc", "vaapi", "qsv", "amf", "videotoolbox"]
+                for line in output.split('\n'):
+                    for hw in hw_encoders:
+                        if hw in line.lower() and line.strip().startswith('V'):
+                            # Extract encoder name
+                            parts = line.split()
+                            if len(parts) >= 2:
+                                info["available_encoders"].append(parts[1])
+            
+            # Check decoders
+            result = subprocess.run(
+                [self.ffmpeg_path, "-decoders"],
+                capture_output=True, text=True
+            )
+            if result.returncode == 0:
+                output = result.stdout
+                hw_decoders = ["cuvid", "vaapi", "qsv"]
+                for line in output.split('\n'):
+                    for hw in hw_decoders:
+                        if hw in line.lower() and line.strip().startswith('V'):
+                            parts = line.split()
+                            if len(parts) >= 2:
+                                info["available_decoders"].append(parts[1])
+                                
+        except Exception as e:
+            print(f"[GPU] Error getting HW info: {e}")
+        
+        return info

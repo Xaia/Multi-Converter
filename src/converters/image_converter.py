@@ -2,6 +2,7 @@
 Multi-Converter - Image Converter Module
 """
 import os
+import time
 from pathlib import Path
 from typing import Optional, Callable
 from dataclasses import dataclass
@@ -196,6 +197,25 @@ class ImageConverter:
             print(f"OCIO transform error: {e}")
             return pixels
     
+    def _format_time(self, seconds: float) -> str:
+        """Format seconds into human-readable time string."""
+        if seconds < 0:
+            return "--:--"
+        
+        hours = int(seconds // 3600)
+        minutes = int((seconds % 3600) // 60)
+        secs = int(seconds % 60)
+        millis = int((seconds % 1) * 1000)
+        
+        if hours > 0:
+            return f"{hours}h {minutes}m {secs}s"
+        elif minutes > 0:
+            return f"{minutes}m {secs}s"
+        elif secs > 0:
+            return f"{secs}.{millis:03d}s"
+        else:
+            return f"{millis}ms"
+    
     def convert(self, input_path: str, settings: dict,
                 progress_callback: Optional[Callable[[float, str], None]] = None) -> dict:
         """
@@ -211,6 +231,8 @@ class ImageConverter:
         """
         if not OIIO_AVAILABLE:
             return {"success": False, "output_path": None, "error": "OpenImageIO not available"}
+        
+        start_time = time.time()
         
         # Build output path
         input_file = Path(input_path)
@@ -296,10 +318,20 @@ class ImageConverter:
             if out_buf.has_error:
                 return {"success": False, "output_path": None, "error": out_buf.geterror()}
             
-            if progress_callback:
-                progress_callback(100, "Conversion complete!")
+            # Calculate elapsed time
+            total_elapsed = time.time() - start_time
+            elapsed_str = self._format_time(total_elapsed)
             
-            return {"success": True, "output_path": output_path, "error": None}
+            if progress_callback:
+                progress_callback(100, f"✓ Complete! Time: {elapsed_str}")
+            
+            return {
+                "success": True, 
+                "output_path": output_path, 
+                "error": None,
+                "elapsed_time": total_elapsed,
+                "elapsed_str": elapsed_str
+            }
             
         except Exception as e:
             return {"success": False, "output_path": None, "error": str(e)}
