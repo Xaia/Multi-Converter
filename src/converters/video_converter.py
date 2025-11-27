@@ -118,24 +118,83 @@ class VideoConverter:
             hw_encoders = self.HW_ENCODERS[hw_accel]
             if hw_encoders and codec_name in hw_encoders:
                 codec = hw_encoders[codec_name]
-                # Add hw accel input options
-                if "nvenc" in codec:
-                    cmd.insert(1, "-hwaccel")
-                    cmd.insert(2, "cuda")
-                elif "vaapi" in codec:
+                # Note: We don't use -hwaccel cuda for decoding because it can cause
+                # green/corrupt frames when pixel formats don't match. CPU decode + GPU encode
+                # is still very fast and much more reliable.
+                if "vaapi" in codec:
                     cmd.insert(1, "-hwaccel")
                     cmd.insert(2, "vaapi")
                     cmd.insert(3, "-hwaccel_device")
                     cmd.insert(4, "/dev/dri/renderD128")
+                    cmd.insert(5, "-hwaccel_output_format")
+                    cmd.insert(6, "vaapi")
         
         # Video codec
         cmd.extend(["-c:v", codec])
         
+        # Detect if using hardware encoder
+        is_nvenc = "nvenc" in codec
+        is_amf = "amf" in codec
+        is_qsv = "qsv" in codec
+        is_vaapi = "vaapi" in codec
+        is_hw_encoder = is_nvenc or is_amf or is_qsv or is_vaapi
+        
         # Quality settings
         quality_mode = settings.get("quality_mode", "CRF (Constant Quality)")
+        crf = settings.get("crf", 23)
+        bitrate = settings.get("bitrate", 5000)
+        preset = settings.get("preset", "medium")
         
-        if "CRF" in quality_mode:
-            crf = settings.get("crf", 23)
+        if is_nvenc:
+            # NVENC specific settings
+            # Use CQ mode (constant quality) - similar to CRF
+            if "CRF" in quality_mode:
+                cmd.extend(["-rc", "vbr", "-cq", str(crf)])
+            else:
+                cmd.extend(["-rc", "cbr", "-b:v", f"{bitrate}k"])
+            
+            # NVENC presets: p1 (fastest) to p7 (slowest/best quality)
+            nvenc_preset_map = {
+                "ultrafast": "p1", "superfast": "p2", "veryfast": "p3",
+                "faster": "p4", "fast": "p5", "medium": "p5",
+                "slow": "p6", "slower": "p7", "veryslow": "p7"
+            }
+            cmd.extend(["-preset", nvenc_preset_map.get(preset, "p5")])
+            # Tune for high quality
+            cmd.extend(["-tune", "hq"])
+            cmd.extend(["-rc-lookahead", "32"])
+            
+        elif is_amf:
+            # AMD AMF settings
+            if "CRF" in quality_mode:
+                cmd.extend(["-rc", "vbr_latency", "-qp_i", str(crf), "-qp_p", str(crf)])
+            else:
+                cmd.extend(["-rc", "cbr", "-b:v", f"{bitrate}k"])
+            cmd.extend(["-quality", "quality"])
+            
+        elif is_qsv:
+            # Intel QSV settings
+            if "CRF" in quality_mode:
+                cmd.extend(["-global_quality", str(crf)])
+            else:
+                cmd.extend(["-b:v", f"{bitrate}k"])
+            qsv_preset_map = {
+                "ultrafast": "veryfast", "superfast": "veryfast", "veryfast": "veryfast",
+                "faster": "faster", "fast": "fast", "medium": "medium",
+                "slow": "slow", "slower": "slower", "veryslow": "veryslow"
+            }
+            cmd.extend(["-preset", qsv_preset_map.get(preset, "medium")])
+            
+        elif is_vaapi:
+            # VAAPI settings (quality through bitrate mainly)
+            if "CRF" in quality_mode:
+                # VAAPI uses qp for quality
+                cmd.extend(["-qp", str(crf)])
+            else:
+                cmd.extend(["-b:v", f"{bitrate}k"])
+            
+        elif "CRF" in quality_mode:
+            # Software encoders
             if codec in ["libx264", "libx265"]:
                 cmd.extend(["-crf", str(crf)])
             elif codec == "libvpx-vp9":
@@ -143,27 +202,30 @@ class VideoConverter:
             elif codec in ["libaom-av1", "libsvtav1"]:
                 cmd.extend(["-crf", str(crf)])
         else:
-            bitrate = settings.get("bitrate", 5000)
             cmd.extend(["-b:v", f"{bitrate}k"])
         
-        # Preset (for x264/x265)
-        preset = settings.get("preset", "medium")
-        if codec in ["libx264", "libx265"]:
-            cmd.extend(["-preset", preset])
-            cmd.extend(["-threads", "0"])  # Auto-detect threads
-        elif codec == "libsvtav1":
-            # SVT-AV1 uses different preset numbering
-            preset_map = {"ultrafast": "12", "veryfast": "10", "fast": "8", "medium": "6", "slow": "4", "veryslow": "2"}
-            cmd.extend(["-preset", preset_map.get(preset, "6")])
-        elif codec == "libvpx-vp9":
-            # VP9: Enable row-based multithreading for speed
-            cmd.extend(["-row-mt", "1", "-threads", "0"])
+        # Software encoder presets
+        if not is_hw_encoder:
+            if codec in ["libx264", "libx265"]:
+                cmd.extend(["-preset", preset])
+                cmd.extend(["-threads", "0"])  # Auto-detect threads
+            elif codec == "libsvtav1":
+                # SVT-AV1 uses different preset numbering
+                svt_preset_map = {"ultrafast": "12", "veryfast": "10", "fast": "8", "medium": "6", "slow": "4", "veryslow": "2"}
+                cmd.extend(["-preset", svt_preset_map.get(preset, "6")])
+            elif codec == "libvpx-vp9":
+                # VP9: Enable row-based multithreading for speed
+                cmd.extend(["-row-mt", "1", "-threads", "0"])
         
         # Resolution
         resolution = settings.get("resolution", "Original")
         if resolution != "Original" and resolution in self.RESOLUTIONS:
             width, height = self.RESOLUTIONS[resolution]
-            cmd.extend(["-vf", f"scale={width}:{height}:force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2"])
+            # For VAAPI, need to use scale_vaapi filter
+            if is_vaapi:
+                cmd.extend(["-vf", f"scale_vaapi={width}:{height}"])
+            else:
+                cmd.extend(["-vf", f"scale={width}:{height}:force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2"])
         
         # Frame rate
         fps = settings.get("fps", "Original")
