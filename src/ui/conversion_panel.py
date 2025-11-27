@@ -5,9 +5,79 @@ from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, 
     QComboBox, QSpinBox, QCheckBox, QGroupBox,
     QFormLayout, QLineEdit, QPushButton, QFileDialog,
-    QSlider, QFrame, QScrollArea
+    QSlider, QFrame, QScrollArea, QGridLayout
 )
 from PyQt6.QtCore import Qt
+
+
+class SectionCard(QFrame):
+    """Modern card-style section with accent bar."""
+    
+    def __init__(self, title: str, accent_color: str = "#4a9eff"):
+        super().__init__()
+        self.setStyleSheet(f"""
+            SectionCard {{
+                background: #1e1e1e;
+                border: none;
+                border-radius: 12px;
+            }}
+        """)
+        
+        self.main_layout = QVBoxLayout(self)
+        self.main_layout.setContentsMargins(0, 0, 0, 0)
+        self.main_layout.setSpacing(0)
+        
+        # Header with accent bar
+        header = QWidget()
+        header.setStyleSheet(f"background: transparent;")
+        header_layout = QHBoxLayout(header)
+        header_layout.setContentsMargins(16, 14, 16, 10)
+        header_layout.setSpacing(10)
+        
+        # Accent bar
+        accent = QFrame()
+        accent.setFixedSize(3, 18)
+        accent.setStyleSheet(f"background: {accent_color}; border-radius: 1px;")
+        header_layout.addWidget(accent)
+        
+        # Title
+        title_label = QLabel(title)
+        title_label.setStyleSheet("""
+            font-size: 13px;
+            font-weight: 600;
+            color: #e0e0e0;
+            letter-spacing: 0.5px;
+        """)
+        header_layout.addWidget(title_label)
+        header_layout.addStretch()
+        
+        self.main_layout.addWidget(header)
+        
+        # Content area
+        self.content = QWidget()
+        self.content.setStyleSheet("background: transparent;")
+        self.content_layout = QVBoxLayout(self.content)
+        self.content_layout.setContentsMargins(16, 0, 16, 16)
+        self.content_layout.setSpacing(12)
+        
+        self.main_layout.addWidget(self.content)
+    
+    def add_row(self, label_text: str, widget: QWidget):
+        """Add a labeled row to the card."""
+        row = QHBoxLayout()
+        row.setSpacing(12)
+        
+        label = QLabel(label_text)
+        label.setStyleSheet("color: #888; font-size: 12px; min-width: 90px;")
+        label.setFixedWidth(100)
+        row.addWidget(label)
+        
+        row.addWidget(widget, 1)
+        self.content_layout.addLayout(row)
+    
+    def add_widget(self, widget: QWidget):
+        """Add a widget directly to the content area."""
+        self.content_layout.addWidget(widget)
 
 
 class ConversionPanel(QWidget):
@@ -37,6 +107,99 @@ class ConversionPanel(QWidget):
         },
     }
     
+    # Modern combo/input styling
+    COMBO_STYLE = """
+        QComboBox {
+            background: #2a2a2a;
+            border: 1px solid #383838;
+            border-radius: 8px;
+            padding: 10px 14px;
+            color: #e0e0e0;
+            font-size: 13px;
+            min-height: 18px;
+        }
+        QComboBox:hover {
+            border-color: #484848;
+            background: #303030;
+        }
+        QComboBox:focus {
+            border-color: #4a9eff;
+        }
+        QComboBox::drop-down {
+            border: none;
+            padding-right: 10px;
+        }
+        QComboBox::down-arrow {
+            image: none;
+            border-left: 5px solid transparent;
+            border-right: 5px solid transparent;
+            border-top: 6px solid #666;
+            margin-right: 8px;
+        }
+        QComboBox QAbstractItemView {
+            background: #2a2a2a;
+            border: 1px solid #383838;
+            border-radius: 8px;
+            selection-background-color: #3a3a3a;
+            padding: 4px;
+        }
+    """
+    
+    INPUT_STYLE = """
+        QLineEdit {
+            background: #2a2a2a;
+            border: 1px solid #383838;
+            border-radius: 8px;
+            padding: 10px 14px;
+            color: #e0e0e0;
+            font-size: 13px;
+        }
+        QLineEdit:hover {
+            border-color: #484848;
+        }
+        QLineEdit:focus {
+            border-color: #4a9eff;
+        }
+    """
+    
+    SPINBOX_STYLE = """
+        QSpinBox {
+            background: #2a2a2a;
+            border: 1px solid #383838;
+            border-radius: 8px;
+            padding: 10px 14px;
+            color: #e0e0e0;
+            font-size: 13px;
+        }
+        QSpinBox:hover {
+            border-color: #484848;
+        }
+        QSpinBox::up-button, QSpinBox::down-button {
+            background: transparent;
+            border: none;
+            width: 20px;
+        }
+    """
+    
+    SLIDER_STYLE = """
+        QSlider::groove:horizontal {
+            background: #2a2a2a;
+            height: 6px;
+            border-radius: 3px;
+        }
+        QSlider::handle:horizontal {
+            background: #4a9eff;
+            width: 16px;
+            height: 16px;
+            margin: -5px 0;
+            border-radius: 8px;
+        }
+        QSlider::sub-page:horizontal {
+            background: #4a9eff;
+            border-radius: 3px;
+        }
+    """
+    
     def __init__(self, mode: str = "video"):
         super().__init__()
         self.mode = mode
@@ -51,14 +214,31 @@ class ConversionPanel(QWidget):
         scroll.setStyleSheet("""
             QScrollArea {
                 border: none;
-                background-color: transparent;
+                background: transparent;
+            }
+            QScrollBar:vertical {
+                background: transparent;
+                width: 8px;
+                margin: 0;
+            }
+            QScrollBar::handle:vertical {
+                background: #404040;
+                border-radius: 4px;
+                min-height: 40px;
+            }
+            QScrollBar::handle:vertical:hover {
+                background: #505050;
+            }
+            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
+                height: 0;
             }
         """)
         
         content = QWidget()
+        content.setStyleSheet("background: transparent;")
         layout = QVBoxLayout(content)
-        layout.setContentsMargins(15, 15, 15, 15)
-        layout.setSpacing(15)
+        layout.setContentsMargins(12, 12, 12, 12)
+        layout.setSpacing(12)
         
         if self.mode == "video":
             self.setup_video_ui(layout)
@@ -74,144 +254,175 @@ class ConversionPanel(QWidget):
     
     def setup_video_ui(self, layout: QVBoxLayout):
         """Set up video conversion options."""
-        # Output format group
-        format_group = QGroupBox("Output Format")
-        format_layout = QFormLayout(format_group)
+        
+        # Output format card
+        format_card = SectionCard("Output Format", "#4a9eff")
         
         self.container_combo = QComboBox()
+        self.container_combo.setStyleSheet(self.COMBO_STYLE)
         self.container_combo.addItems(["MP4", "WebM", "MKV", "MOV", "AVI"])
         self.container_combo.currentTextChanged.connect(self.on_container_changed)
-        format_layout.addRow("Container:", self.container_combo)
+        format_card.add_row("Container", self.container_combo)
         
         self.codec_combo = QComboBox()
+        self.codec_combo.setStyleSheet(self.COMBO_STYLE)
         self.codec_combo.addItems(["H.264 (libx264)", "H.265 (libx265)", "VP9", "AV1 (libaom)", "AV1 (SVT-AV1)"])
-        format_layout.addRow("Video Codec:", self.codec_combo)
+        format_card.add_row("Video Codec", self.codec_combo)
         
         self.audio_codec_combo = QComboBox()
+        self.audio_codec_combo.setStyleSheet(self.COMBO_STYLE)
         self.audio_codec_combo.addItems(["AAC", "Opus", "MP3", "Copy", "No Audio"])
-        format_layout.addRow("Audio Codec:", self.audio_codec_combo)
+        format_card.add_row("Audio Codec", self.audio_codec_combo)
         
-        layout.addWidget(format_group)
+        layout.addWidget(format_card)
         
         # Apply initial compatibility filter
         self.on_container_changed(self.container_combo.currentText())
         
-        # Quality group
-        quality_group = QGroupBox("Quality Settings")
-        quality_layout = QFormLayout(quality_group)
+        # Quality card
+        quality_card = SectionCard("Quality Settings", "#10b981")
         
         self.quality_mode_combo = QComboBox()
+        self.quality_mode_combo.setStyleSheet(self.COMBO_STYLE)
         self.quality_mode_combo.addItems(["CRF (Constant Quality)", "Bitrate", "Two-Pass"])
         self.quality_mode_combo.currentIndexChanged.connect(self.update_quality_widgets)
-        quality_layout.addRow("Mode:", self.quality_mode_combo)
+        quality_card.add_row("Mode", self.quality_mode_combo)
         
         # CRF slider
         crf_widget = QWidget()
+        crf_widget.setStyleSheet("background: transparent;")
         crf_layout = QHBoxLayout(crf_widget)
         crf_layout.setContentsMargins(0, 0, 0, 0)
+        crf_layout.setSpacing(12)
         
         self.crf_slider = QSlider(Qt.Orientation.Horizontal)
+        self.crf_slider.setStyleSheet(self.SLIDER_STYLE)
         self.crf_slider.setRange(0, 51)
         self.crf_slider.setValue(23)
         self.crf_slider.valueChanged.connect(self.update_crf_label)
         crf_layout.addWidget(self.crf_slider)
         
         self.crf_label = QLabel("23")
-        self.crf_label.setMinimumWidth(30)
+        self.crf_label.setStyleSheet("color: #4a9eff; font-weight: 600; font-size: 14px; min-width: 28px;")
+        self.crf_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         crf_layout.addWidget(self.crf_label)
         
-        quality_layout.addRow("CRF:", crf_widget)
+        quality_card.add_row("CRF", crf_widget)
         
         # Bitrate
         self.bitrate_spin = QSpinBox()
+        self.bitrate_spin.setStyleSheet(self.SPINBOX_STYLE)
         self.bitrate_spin.setRange(100, 100000)
         self.bitrate_spin.setValue(5000)
         self.bitrate_spin.setSuffix(" kbps")
         self.bitrate_spin.setEnabled(False)
-        quality_layout.addRow("Bitrate:", self.bitrate_spin)
+        quality_card.add_row("Bitrate", self.bitrate_spin)
         
         # Preset
         self.preset_combo = QComboBox()
+        self.preset_combo.setStyleSheet(self.COMBO_STYLE)
         self.preset_combo.addItems(["ultrafast", "superfast", "veryfast", "faster", "fast", "medium", "slow", "slower", "veryslow"])
         self.preset_combo.setCurrentText("medium")
-        quality_layout.addRow("Preset:", self.preset_combo)
+        quality_card.add_row("Preset", self.preset_combo)
         
-        layout.addWidget(quality_group)
+        layout.addWidget(quality_card)
         
-        # Resolution group
-        resolution_group = QGroupBox("Resolution & Scaling")
-        resolution_layout = QFormLayout(resolution_group)
+        # Resolution card
+        resolution_card = SectionCard("Resolution & Scaling", "#f59e0b")
         
         self.resolution_combo = QComboBox()
+        self.resolution_combo.setStyleSheet(self.COMBO_STYLE)
         self.resolution_combo.addItems(["Original", "4K (3840x2160)", "1440p (2560x1440)", "1080p (1920x1080)", "720p (1280x720)", "480p (854x480)", "Custom"])
-        resolution_layout.addRow("Resolution:", self.resolution_combo)
+        resolution_card.add_row("Resolution", self.resolution_combo)
         
         self.fps_combo = QComboBox()
+        self.fps_combo.setStyleSheet(self.COMBO_STYLE)
         self.fps_combo.addItems(["Original", "60", "30", "24", "25", "29.97", "23.976"])
-        resolution_layout.addRow("Frame Rate:", self.fps_combo)
+        resolution_card.add_row("Frame Rate", self.fps_combo)
         
-        layout.addWidget(resolution_group)
+        layout.addWidget(resolution_card)
         
-        # Hardware acceleration group
-        hw_group = QGroupBox("Hardware Acceleration")
-        hw_layout = QFormLayout(hw_group)
+        # Hardware acceleration card
+        hw_card = SectionCard("Hardware Acceleration", "#8b5cf6")
         
         self.hw_accel_combo = QComboBox()
+        self.hw_accel_combo.setStyleSheet(self.COMBO_STYLE)
         self.hw_accel_combo.addItems(["None (CPU)", "NVIDIA NVENC", "AMD AMF", "Intel QSV", "VAAPI"])
-        hw_layout.addRow("Encoder:", self.hw_accel_combo)
+        hw_card.add_row("Encoder", self.hw_accel_combo)
         
-        layout.addWidget(hw_group)
+        layout.addWidget(hw_card)
         
-        # Output path group
-        output_group = QGroupBox("Output")
-        output_layout = QFormLayout(output_group)
+        # Output card
+        output_card = SectionCard("Output", "#ec4899")
         
         output_widget = QWidget()
+        output_widget.setStyleSheet("background: transparent;")
         output_h_layout = QHBoxLayout(output_widget)
         output_h_layout.setContentsMargins(0, 0, 0, 0)
+        output_h_layout.setSpacing(8)
         
         self.output_path = QLineEdit()
+        self.output_path.setStyleSheet(self.INPUT_STYLE)
         self.output_path.setPlaceholderText("Same as source (default)")
         output_h_layout.addWidget(self.output_path)
         
-        browse_btn = QPushButton("Browse...")
+        browse_btn = QPushButton("Browse")
+        browse_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        browse_btn.setStyleSheet("""
+            QPushButton {
+                background: #2a2a2a;
+                border: 1px solid #383838;
+                border-radius: 8px;
+                padding: 10px 16px;
+                color: #aaa;
+                font-size: 12px;
+            }
+            QPushButton:hover {
+                background: #363636;
+                color: #fff;
+            }
+        """)
         browse_btn.clicked.connect(self.browse_output)
         output_h_layout.addWidget(browse_btn)
         
-        output_layout.addRow("Output Folder:", output_widget)
+        output_card.add_row("Folder", output_widget)
         
         self.suffix_edit = QLineEdit()
+        self.suffix_edit.setStyleSheet(self.INPUT_STYLE)
         self.suffix_edit.setPlaceholderText("_converted")
-        output_layout.addRow("File Suffix:", self.suffix_edit)
+        output_card.add_row("Suffix", self.suffix_edit)
         
-        layout.addWidget(output_group)
+        layout.addWidget(output_card)
     
     def setup_image_ui(self, layout: QVBoxLayout):
         """Set up image conversion options."""
-        # Output format group
-        format_group = QGroupBox("Output Format")
-        format_layout = QFormLayout(format_group)
+        
+        # Output format card
+        format_card = SectionCard("Output Format", "#4a9eff")
         
         self.image_format_combo = QComboBox()
+        self.image_format_combo.setStyleSheet(self.COMBO_STYLE)
         self.image_format_combo.addItems(["EXR", "JPEG", "PNG", "TIFF"])
         self.image_format_combo.currentTextChanged.connect(self.update_image_options)
-        format_layout.addRow("Format:", self.image_format_combo)
+        format_card.add_row("Format", self.image_format_combo)
         
         self.bit_depth_combo = QComboBox()
+        self.bit_depth_combo.setStyleSheet(self.COMBO_STYLE)
         self.bit_depth_combo.addItems(["16-bit Half Float", "32-bit Float", "8-bit", "16-bit Integer"])
-        format_layout.addRow("Bit Depth:", self.bit_depth_combo)
+        format_card.add_row("Bit Depth", self.bit_depth_combo)
         
         self.compression_combo = QComboBox()
+        self.compression_combo.setStyleSheet(self.COMBO_STYLE)
         self.compression_combo.addItems(["ZIP", "PIZ", "DWAA", "DWAB", "None"])
-        format_layout.addRow("Compression:", self.compression_combo)
+        format_card.add_row("Compression", self.compression_combo)
         
-        layout.addWidget(format_group)
+        layout.addWidget(format_card)
         
-        # Color management group
-        color_group = QGroupBox("Color Management")
-        color_layout = QFormLayout(color_group)
+        # Color management card
+        color_card = SectionCard("Color Management", "#10b981")
         
         self.input_colorspace_combo = QComboBox()
+        self.input_colorspace_combo.setStyleSheet(self.COMBO_STYLE)
         self.input_colorspace_combo.addItems([
             "Auto-detect",
             "sRGB - Texture",
@@ -220,9 +431,10 @@ class ConversionPanel(QWidget):
             "ACES2065-1",
             "Raw"
         ])
-        color_layout.addRow("Input Color Space:", self.input_colorspace_combo)
+        color_card.add_row("Input Space", self.input_colorspace_combo)
         
         self.output_colorspace_combo = QComboBox()
+        self.output_colorspace_combo.setStyleSheet(self.COMBO_STYLE)
         self.output_colorspace_combo.addItems([
             "ACEScg",
             "ACES2065-1",
@@ -231,98 +443,163 @@ class ConversionPanel(QWidget):
             "sRGB - Display",
             "Raw (No Conversion)"
         ])
-        color_layout.addRow("Output Color Space:", self.output_colorspace_combo)
+        color_card.add_row("Output Space", self.output_colorspace_combo)
         
         self.ocio_config_combo = QComboBox()
+        self.ocio_config_combo.setStyleSheet(self.COMBO_STYLE)
         self.ocio_config_combo.addItems([
             "ACES 1.3 (System Default)",
             "Custom..."
         ])
-        color_layout.addRow("OCIO Config:", self.ocio_config_combo)
+        color_card.add_row("OCIO Config", self.ocio_config_combo)
         
-        layout.addWidget(color_group)
+        layout.addWidget(color_card)
         
-        # EXR options group
-        self.exr_group = QGroupBox("EXR Options")
-        exr_layout = QFormLayout(self.exr_group)
+        # EXR options card
+        self.exr_card = SectionCard("EXR Options", "#f59e0b")
         
         self.mipmap_check = QCheckBox("Generate Mipmaps")
-        exr_layout.addRow(self.mipmap_check)
+        self.mipmap_check.setStyleSheet("""
+            QCheckBox {
+                color: #ccc;
+                font-size: 13px;
+                spacing: 8px;
+            }
+            QCheckBox::indicator {
+                width: 18px;
+                height: 18px;
+                border-radius: 4px;
+                border: 1px solid #383838;
+                background: #2a2a2a;
+            }
+            QCheckBox::indicator:checked {
+                background: #4a9eff;
+                border-color: #4a9eff;
+            }
+        """)
+        self.exr_card.add_widget(self.mipmap_check)
         
         self.tile_size_combo = QComboBox()
+        self.tile_size_combo.setStyleSheet(self.COMBO_STYLE)
         self.tile_size_combo.addItems(["Scanline", "32x32", "64x64", "128x128", "256x256"])
         self.tile_size_combo.setCurrentText("64x64")
-        exr_layout.addRow("Tile Size:", self.tile_size_combo)
+        self.exr_card.add_row("Tile Size", self.tile_size_combo)
         
-        layout.addWidget(self.exr_group)
+        layout.addWidget(self.exr_card)
         
-        # JPEG options group (hidden by default)
-        self.jpeg_group = QGroupBox("JPEG Options")
-        jpeg_layout = QFormLayout(self.jpeg_group)
+        # JPEG options card (hidden by default)
+        self.jpeg_card = SectionCard("JPEG Options", "#f59e0b")
         
         quality_widget = QWidget()
+        quality_widget.setStyleSheet("background: transparent;")
         quality_h_layout = QHBoxLayout(quality_widget)
         quality_h_layout.setContentsMargins(0, 0, 0, 0)
+        quality_h_layout.setSpacing(12)
         
         self.jpeg_quality_slider = QSlider(Qt.Orientation.Horizontal)
+        self.jpeg_quality_slider.setStyleSheet(self.SLIDER_STYLE)
         self.jpeg_quality_slider.setRange(1, 100)
         self.jpeg_quality_slider.setValue(95)
         self.jpeg_quality_slider.valueChanged.connect(self.update_jpeg_label)
         quality_h_layout.addWidget(self.jpeg_quality_slider)
         
         self.jpeg_quality_label = QLabel("95")
-        self.jpeg_quality_label.setMinimumWidth(30)
+        self.jpeg_quality_label.setStyleSheet("color: #4a9eff; font-weight: 600; font-size: 14px; min-width: 28px;")
+        self.jpeg_quality_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         quality_h_layout.addWidget(self.jpeg_quality_label)
         
-        jpeg_layout.addRow("Quality:", quality_widget)
+        self.jpeg_card.add_row("Quality", quality_widget)
         
-        self.jpeg_group.setVisible(False)
-        layout.addWidget(self.jpeg_group)
+        self.jpeg_card.setVisible(False)
+        layout.addWidget(self.jpeg_card)
         
-        # Quick presets
-        presets_group = QGroupBox("Quick Presets")
-        presets_layout = QVBoxLayout(presets_group)
+        # Quick presets card
+        presets_card = SectionCard("Quick Presets", "#8b5cf6")
         
-        preset_btn_layout = QHBoxLayout()
+        preset_widget = QWidget()
+        preset_widget.setStyleSheet("background: transparent;")
+        preset_layout = QHBoxLayout(preset_widget)
+        preset_layout.setContentsMargins(0, 0, 0, 0)
+        preset_layout.setSpacing(8)
         
-        jpg_to_aces_btn = QPushButton("JPG → ACES EXR")
+        preset_btn_style = """
+            QPushButton {
+                background: #2a2a2a;
+                border: 1px solid #383838;
+                border-radius: 8px;
+                padding: 10px 12px;
+                color: #aaa;
+                font-size: 11px;
+            }
+            QPushButton:hover {
+                background: #363636;
+                color: #fff;
+                border-color: #4a9eff;
+            }
+        """
+        
+        jpg_to_aces_btn = QPushButton("JPG → ACES")
+        jpg_to_aces_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        jpg_to_aces_btn.setStyleSheet(preset_btn_style)
         jpg_to_aces_btn.clicked.connect(lambda: self.apply_preset("jpg_to_aces"))
-        preset_btn_layout.addWidget(jpg_to_aces_btn)
+        preset_layout.addWidget(jpg_to_aces_btn)
         
-        exr_to_srgb_btn = QPushButton("EXR → sRGB JPG")
+        exr_to_srgb_btn = QPushButton("EXR → sRGB")
+        exr_to_srgb_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        exr_to_srgb_btn.setStyleSheet(preset_btn_style)
         exr_to_srgb_btn.clicked.connect(lambda: self.apply_preset("exr_to_srgb"))
-        preset_btn_layout.addWidget(exr_to_srgb_btn)
+        preset_layout.addWidget(exr_to_srgb_btn)
         
-        tiff_to_aces_btn = QPushButton("TIFF → ACES EXR")
+        tiff_to_aces_btn = QPushButton("TIFF → ACES")
+        tiff_to_aces_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        tiff_to_aces_btn.setStyleSheet(preset_btn_style)
         tiff_to_aces_btn.clicked.connect(lambda: self.apply_preset("tiff_to_aces"))
-        preset_btn_layout.addWidget(tiff_to_aces_btn)
+        preset_layout.addWidget(tiff_to_aces_btn)
         
-        presets_layout.addLayout(preset_btn_layout)
-        layout.addWidget(presets_group)
+        presets_card.add_widget(preset_widget)
+        layout.addWidget(presets_card)
         
-        # Output path group
-        output_group = QGroupBox("Output")
-        output_layout = QFormLayout(output_group)
+        # Output card
+        output_card = SectionCard("Output", "#ec4899")
         
         output_widget = QWidget()
+        output_widget.setStyleSheet("background: transparent;")
         output_h_layout = QHBoxLayout(output_widget)
         output_h_layout.setContentsMargins(0, 0, 0, 0)
+        output_h_layout.setSpacing(8)
         
         self.image_output_path = QLineEdit()
+        self.image_output_path.setStyleSheet(self.INPUT_STYLE)
         self.image_output_path.setPlaceholderText("Same as source (default)")
         output_h_layout.addWidget(self.image_output_path)
         
-        browse_btn = QPushButton("Browse...")
+        browse_btn = QPushButton("Browse")
+        browse_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        browse_btn.setStyleSheet("""
+            QPushButton {
+                background: #2a2a2a;
+                border: 1px solid #383838;
+                border-radius: 8px;
+                padding: 10px 16px;
+                color: #aaa;
+                font-size: 12px;
+            }
+            QPushButton:hover {
+                background: #363636;
+                color: #fff;
+            }
+        """)
         browse_btn.clicked.connect(self.browse_output_image)
         output_h_layout.addWidget(browse_btn)
         
-        output_layout.addRow("Output Folder:", output_widget)
+        output_card.add_row("Folder", output_widget)
         
         self.image_suffix_edit = QLineEdit()
+        self.image_suffix_edit.setStyleSheet(self.INPUT_STYLE)
         self.image_suffix_edit.setPlaceholderText("_converted")
-        output_layout.addRow("File Suffix:", self.image_suffix_edit)
+        output_card.add_row("Suffix", self.image_suffix_edit)
         
-        layout.addWidget(output_group)
+        layout.addWidget(output_card)
     
     def update_quality_widgets(self, index: int):
         """Update quality widgets based on mode selection."""
@@ -343,8 +620,8 @@ class ConversionPanel(QWidget):
         is_exr = format_text == "EXR"
         is_jpeg = format_text == "JPEG"
         
-        self.exr_group.setVisible(is_exr)
-        self.jpeg_group.setVisible(is_jpeg)
+        self.exr_card.setVisible(is_exr)
+        self.jpeg_card.setVisible(is_jpeg)
         
         # Update bit depth options
         self.bit_depth_combo.clear()
