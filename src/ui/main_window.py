@@ -8,12 +8,12 @@ from pathlib import Path
 
 from PyQt6.QtWidgets import (
     QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, 
-    QTabWidget, QStatusBar, QToolBar, QSplitter,
+    QTabWidget, QStatusBar, QSplitter,
     QFrame, QLabel, QPushButton, QProgressBar,
     QInputDialog, QMessageBox, QFileDialog, QApplication
 )
-from PyQt6.QtCore import Qt, QSize, QTimer, pyqtSignal, QObject, QPoint, QEvent
-from PyQt6.QtGui import QAction, QIcon
+from PyQt6.QtCore import Qt, QTimer, pyqtSignal, QObject
+from PyQt6.QtGui import QAction, QMouseEvent
 
 from .drop_area import DropArea
 from .conversion_panel import ConversionPanel
@@ -21,6 +21,114 @@ from .conversion_panel import ConversionPanel
 from ..converters.video_converter import VideoConverter
 from ..converters.image_converter import ImageConverter
 from ..core.job_queue import JobQueue, JobType, JobStatus
+
+class DraggableTitleBar(QWidget):
+    """Custom draggable title bar for borderless window - Wayland compatible."""
+    
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._parent = parent
+        self._drag_pos = None
+        self._is_dragging = False
+        self.setFixedHeight(40)
+        self.setMouseTracking(True)
+        self.setCursor(Qt.CursorShape.ArrowCursor)
+        self.setup_ui()
+    
+    def setup_ui(self):
+        self.setStyleSheet("background: transparent;")
+        
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(16, 0, 8, 0)
+        layout.setSpacing(0)
+        
+        # App title with gradient/styled text
+        title = QLabel("MULTI")
+        title.setStyleSheet("""
+            color: #4a9eff;
+            font-size: 13px;
+            font-weight: 700;
+            letter-spacing: 2px;
+        """)
+        layout.addWidget(title)
+        
+        title2 = QLabel("CONVERTER")
+        title2.setStyleSheet("""
+            color: #888;
+            font-size: 13px;
+            font-weight: 500;
+            letter-spacing: 2px;
+        """)
+        layout.addWidget(title2)
+        
+        layout.addStretch()
+        
+        # Window controls - minimal style
+        btn_base = """
+            QPushButton {{
+                background: transparent;
+                border: none;
+                color: #666;
+                font-size: {size}px;
+                min-width: 40px;
+                min-height: 40px;
+            }}
+            QPushButton:hover {{
+                color: #fff;
+                background: {hover_bg};
+            }}
+        """
+        
+        min_btn = QPushButton("─")
+        min_btn.setStyleSheet(btn_base.format(size=12, hover_bg="rgba(255,255,255,0.1)"))
+        min_btn.clicked.connect(self._parent.showMinimized)
+        layout.addWidget(min_btn)
+        
+        self.max_btn = QPushButton("□")
+        self.max_btn.setStyleSheet(btn_base.format(size=11, hover_bg="rgba(255,255,255,0.1)"))
+        self.max_btn.clicked.connect(self._toggle_max)
+        layout.addWidget(self.max_btn)
+        
+        close_btn = QPushButton("×")
+        close_btn.setStyleSheet(btn_base.format(size=18, hover_bg="#e81123"))
+        close_btn.clicked.connect(self._parent.close)
+        layout.addWidget(close_btn)
+    
+    def _toggle_max(self):
+        if self._parent.isMaximized():
+            self._parent.showNormal()
+            self.max_btn.setText("□")
+        else:
+            self._parent.showMaximized()
+            self.max_btn.setText("❐")
+    
+    def mousePressEvent(self, event: QMouseEvent):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._is_dragging = True
+            self._drag_pos = event.globalPosition().toPoint() - self._parent.frameGeometry().topLeft()
+            # For Wayland: start interactive move if available
+            if hasattr(self._parent.windowHandle(), 'startSystemMove'):
+                self._parent.windowHandle().startSystemMove()
+                self._is_dragging = False
+        super().mousePressEvent(event)
+    
+    def mouseMoveEvent(self, event: QMouseEvent):
+        # Fallback for X11/XWayland
+        if self._is_dragging and self._drag_pos is not None:
+            if event.buttons() & Qt.MouseButton.LeftButton:
+                new_pos = event.globalPosition().toPoint() - self._drag_pos
+                self._parent.move(new_pos)
+        super().mouseMoveEvent(event)
+    
+    def mouseReleaseEvent(self, event: QMouseEvent):
+        self._is_dragging = False
+        self._drag_pos = None
+        super().mouseReleaseEvent(event)
+    
+    def mouseDoubleClickEvent(self, event: QMouseEvent):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._toggle_max()
+        super().mouseDoubleClickEvent(event)
 
 
 class ConversionSignals(QObject):
@@ -41,19 +149,13 @@ class MainWindow(QMainWindow):
         
         # Make window borderless
         self.setWindowFlags(Qt.WindowType.FramelessWindowHint)
-        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, False)
         
         self.setWindowTitle("Multi-Converter")
-        self.setMinimumSize(1200, 800)
-        self.resize(1400, 900)
+        self.setMinimumSize(1100, 750)
+        self.resize(1300, 850)
         
-        # For dragging borderless window
-        self._drag_active = False
-        self._drag_start_pos = None
-        self._drag_window_pos = None
-        
-        # Install event filter on application to catch all mouse events
-        QApplication.instance().installEventFilter(self)
+        # Apply modern stylesheet
+        self._apply_modern_style()
         
         # Conversion timing
         self._conversion_start_time = None
@@ -61,6 +163,231 @@ class MainWindow(QMainWindow):
         # Ensure presets directory exists
         self.PRESETS_DIR.mkdir(parents=True, exist_ok=True)
         
+        # Initialize everything
+        self._init_converters()
+    
+    def _apply_modern_style(self):
+        """Apply modern flat design stylesheet."""
+        self.setStyleSheet("""
+            QMainWindow, QWidget {
+                background-color: #1a1a1a;
+                color: #e0e0e0;
+                font-family: 'Segoe UI', 'SF Pro Display', -apple-system, sans-serif;
+            }
+            
+            QFrame {
+                background-color: #242424;
+                border: 1px solid #333;
+                border-radius: 8px;
+            }
+            
+            QTabWidget::pane {
+                border: none;
+                background: #242424;
+                border-radius: 8px;
+            }
+            
+            QTabBar::tab {
+                background: transparent;
+                color: #888;
+                padding: 10px 24px;
+                margin-right: 4px;
+                border: none;
+                font-weight: 500;
+            }
+            
+            QTabBar::tab:selected {
+                color: #fff;
+                background: #333;
+                border-radius: 6px;
+            }
+            
+            QTabBar::tab:hover:!selected {
+                color: #bbb;
+            }
+            
+            QGroupBox {
+                font-weight: 600;
+                font-size: 12px;
+                color: #888;
+                border: none;
+                margin-top: 16px;
+                padding-top: 8px;
+            }
+            
+            QGroupBox::title {
+                subcontrol-origin: margin;
+                left: 0px;
+                padding: 0 4px;
+            }
+            
+            QLabel {
+                color: #ccc;
+            }
+            
+            QComboBox {
+                background: #2a2a2a;
+                border: 1px solid #404040;
+                border-radius: 6px;
+                padding: 8px 12px;
+                min-height: 20px;
+                color: #e0e0e0;
+            }
+            
+            QComboBox:hover {
+                border-color: #505050;
+            }
+            
+            QComboBox:focus {
+                border-color: #4a9eff;
+            }
+            
+            QComboBox::drop-down {
+                border: none;
+                padding-right: 8px;
+            }
+            
+            QComboBox QAbstractItemView {
+                background: #2a2a2a;
+                border: 1px solid #404040;
+                selection-background-color: #404040;
+                outline: none;
+            }
+            
+            QSpinBox, QLineEdit {
+                background: #2a2a2a;
+                border: 1px solid #404040;
+                border-radius: 6px;
+                padding: 8px 12px;
+                color: #e0e0e0;
+            }
+            
+            QSpinBox:focus, QLineEdit:focus {
+                border-color: #4a9eff;
+            }
+            
+            QSlider::groove:horizontal {
+                background: #333;
+                height: 6px;
+                border-radius: 3px;
+            }
+            
+            QSlider::handle:horizontal {
+                background: #4a9eff;
+                width: 16px;
+                height: 16px;
+                margin: -5px 0;
+                border-radius: 8px;
+            }
+            
+            QSlider::sub-page:horizontal {
+                background: #4a9eff;
+                border-radius: 3px;
+            }
+            
+            QCheckBox {
+                spacing: 8px;
+            }
+            
+            QCheckBox::indicator {
+                width: 18px;
+                height: 18px;
+                border-radius: 4px;
+                border: 2px solid #505050;
+                background: transparent;
+            }
+            
+            QCheckBox::indicator:checked {
+                background: #4a9eff;
+                border-color: #4a9eff;
+            }
+            
+            QProgressBar {
+                background: #333;
+                border: none;
+                border-radius: 4px;
+                height: 8px;
+                text-align: center;
+            }
+            
+            QProgressBar::chunk {
+                background: #4a9eff;
+                border-radius: 4px;
+            }
+            
+            QScrollArea {
+                border: none;
+                background: transparent;
+            }
+            
+            QScrollBar:vertical {
+                background: transparent;
+                width: 8px;
+                margin: 0;
+            }
+            
+            QScrollBar::handle:vertical {
+                background: #444;
+                border-radius: 4px;
+                min-height: 30px;
+            }
+            
+            QScrollBar::handle:vertical:hover {
+                background: #555;
+            }
+            
+            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
+                height: 0;
+            }
+            
+            QStatusBar {
+                background: #1a1a1a;
+                color: #666;
+                border-top: 1px solid #333;
+            }
+            
+            QMenuBar {
+                background: transparent;
+                color: #888;
+                padding: 4px;
+            }
+            
+            QMenuBar::item {
+                padding: 6px 12px;
+                border-radius: 4px;
+            }
+            
+            QMenuBar::item:selected {
+                background: #333;
+                color: #fff;
+            }
+            
+            QMenu {
+                background: #2a2a2a;
+                border: 1px solid #404040;
+                border-radius: 8px;
+                padding: 4px;
+            }
+            
+            QMenu::item {
+                padding: 8px 24px;
+                border-radius: 4px;
+            }
+            
+            QMenu::item:selected {
+                background: #404040;
+            }
+            
+            QToolBar {
+                background: transparent;
+                border: none;
+                spacing: 8px;
+                padding: 4px;
+            }
+        """)
+    
+    def _init_converters(self):
+        """Initialize converters and job queue."""
         # Initialize converters and job queue
         self.video_converter = VideoConverter()
         self.image_converter = ImageConverter()
@@ -82,8 +409,10 @@ class MainWindow(QMainWindow):
         
         self.setup_ui()
         self.setup_menubar()
-        self.setup_toolbar()
         self.setup_statusbar()
+        
+        # Connect Add Files button from drop area
+        self.drop_area.add_files_btn.clicked.connect(self.open_files)
     
     def setup_ui(self):
         """Set up the main UI layout."""
@@ -140,54 +469,64 @@ class MainWindow(QMainWindow):
         
         # Convert button and progress
         bottom_frame = QFrame()
+        bottom_frame.setStyleSheet("QFrame { border: none; background: transparent; }")
         bottom_layout = QVBoxLayout(bottom_frame)
+        bottom_layout.setSpacing(12)
         
         # Button row with Convert and Stop
         button_row = QHBoxLayout()
+        button_row.setSpacing(10)
         
         self.convert_btn = QPushButton("Convert")
-        self.convert_btn.setMinimumHeight(50)
+        self.convert_btn.setMinimumHeight(48)
+        self.convert_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.convert_btn.setStyleSheet("""
             QPushButton {
-                background-color: #4285f4;
+                background: #4a9eff;
                 color: white;
-                font-size: 16px;
-                font-weight: bold;
+                font-size: 15px;
+                font-weight: 600;
+                border: none;
                 border-radius: 8px;
+                padding: 0 32px;
             }
             QPushButton:hover {
-                background-color: #5294ff;
+                background: #5aabff;
             }
             QPushButton:pressed {
-                background-color: #3275e4;
+                background: #3a8eef;
             }
             QPushButton:disabled {
-                background-color: #555555;
+                background: #404040;
+                color: #666;
             }
         """)
         self.convert_btn.clicked.connect(self.start_conversion)
         button_row.addWidget(self.convert_btn, 3)
         
         self.stop_btn = QPushButton("Stop")
-        self.stop_btn.setMinimumHeight(50)
+        self.stop_btn.setMinimumHeight(48)
         self.stop_btn.setEnabled(False)
+        self.stop_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.stop_btn.setStyleSheet("""
             QPushButton {
-                background-color: #dc3545;
+                background: #e84855;
                 color: white;
-                font-size: 16px;
-                font-weight: bold;
+                font-size: 15px;
+                font-weight: 600;
+                border: none;
                 border-radius: 8px;
+                padding: 0 24px;
             }
             QPushButton:hover {
-                background-color: #e4606d;
+                background: #f05965;
             }
             QPushButton:pressed {
-                background-color: #c82333;
+                background: #d83845;
             }
             QPushButton:disabled {
-                background-color: #555555;
-                color: #888888;
+                background: #404040;
+                color: #666;
             }
         """)
         self.stop_btn.clicked.connect(self.stop_conversion)
@@ -197,26 +536,33 @@ class MainWindow(QMainWindow):
         
         self.progress_bar = QProgressBar()
         self.progress_bar.setVisible(False)
+        self.progress_bar.setTextVisible(False)
+        self.progress_bar.setFixedHeight(6)
         bottom_layout.addWidget(self.progress_bar)
         
         # Done label (shows elapsed time after completion)
         self.done_label = QLabel("")
         self.done_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.done_label.setStyleSheet("color: #4CAF50; font-size: 14px; font-weight: bold;")
+        self.done_label.setStyleSheet("color: #4ade80; font-size: 13px; font-weight: 500;")
         self.done_label.setVisible(False)
         bottom_layout.addWidget(self.done_label)
         
         # Save preset button
-        self.save_preset_btn = QPushButton("💾 Save Current Settings as Preset")
+        self.save_preset_btn = QPushButton("Save as Preset")
+        self.save_preset_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.save_preset_btn.setStyleSheet("""
             QPushButton {
-                background-color: #444;
-                color: #ddd;
-                padding: 8px;
-                border-radius: 4px;
+                background: transparent;
+                color: #888;
+                padding: 10px;
+                border: 1px solid #404040;
+                border-radius: 6px;
+                font-size: 13px;
             }
             QPushButton:hover {
-                background-color: #555;
+                background: #333;
+                color: #ccc;
+                border-color: #505050;
             }
         """)
         self.save_preset_btn.clicked.connect(self.save_preset)
@@ -273,25 +619,6 @@ class MainWindow(QMainWindow):
         about_action = QAction("About", self)
         about_action.triggered.connect(self.show_about)
         help_menu.addAction(about_action)
-    
-    def setup_toolbar(self):
-        """Set up the toolbar."""
-        toolbar = QToolBar("Main Toolbar")
-        toolbar.setIconSize(QSize(24, 24))
-        toolbar.setMovable(False)
-        self.addToolBar(toolbar)
-        
-        # Add files button
-        add_btn = QPushButton("Add Files")
-        add_btn.clicked.connect(self.open_files)
-        toolbar.addWidget(add_btn)
-        
-        toolbar.addSeparator()
-        
-        # Clear button
-        clear_btn = QPushButton("Clear")
-        clear_btn.clicked.connect(self.clear_files)
-        toolbar.addWidget(clear_btn)
     
     def setup_statusbar(self):
         """Set up the status bar."""
@@ -444,122 +771,8 @@ class MainWindow(QMainWindow):
         )
     
     def _create_title_bar(self) -> QWidget:
-        """Create custom title bar for borderless window."""
-        title_bar = QWidget()
-        title_bar.setFixedHeight(40)
-        title_bar.setStyleSheet("""
-            QWidget {
-                background-color: #1a1a1a;
-                border-bottom: 1px solid #333;
-            }
-        """)
-        
-        layout = QHBoxLayout(title_bar)
-        layout.setContentsMargins(10, 0, 10, 0)
-        layout.setSpacing(10)
-        
-        # App icon/title
-        title_label = QLabel("🎬 Multi-Converter")
-        title_label.setStyleSheet("color: #ddd; font-size: 14px; font-weight: bold; border: none;")
-        layout.addWidget(title_label)
-        
-        layout.addStretch()
-        
-        # Window control buttons
-        btn_style = """
-            QPushButton {
-                background-color: transparent;
-                color: #aaa;
-                border: none;
-                font-size: 16px;
-                padding: 8px 12px;
-            }
-            QPushButton:hover {
-                background-color: #333;
-            }
-        """
-        close_btn_style = """
-            QPushButton {
-                background-color: transparent;
-                color: #aaa;
-                border: none;
-                font-size: 16px;
-                padding: 8px 12px;
-            }
-            QPushButton:hover {
-                background-color: #dc3545;
-                color: white;
-            }
-        """
-        
-        min_btn = QPushButton("─")
-        min_btn.setStyleSheet(btn_style)
-        min_btn.setFixedSize(40, 30)
-        min_btn.clicked.connect(self.showMinimized)
-        layout.addWidget(min_btn)
-        
-        max_btn = QPushButton("□")
-        max_btn.setStyleSheet(btn_style)
-        max_btn.setFixedSize(40, 30)
-        max_btn.clicked.connect(self._toggle_maximize)
-        layout.addWidget(max_btn)
-        
-        close_btn = QPushButton("✕")
-        close_btn.setStyleSheet(close_btn_style)
-        close_btn.setFixedSize(40, 30)
-        close_btn.clicked.connect(self.close)
-        layout.addWidget(close_btn)
-        
-        return title_bar
-    
-    def _toggle_maximize(self):
-        """Toggle between maximized and normal window state."""
-        if self.isMaximized():
-            self.showNormal()
-        else:
-            self.showMaximized()
-    
-    def eventFilter(self, obj, event):
-        """Global event filter to handle window dragging."""
-        # Right-click anywhere to drag
-        if event.type() == QEvent.Type.MouseButtonPress:
-            if event.button() == Qt.MouseButton.RightButton:
-                self._drag_active = True
-                self._drag_start_pos = event.globalPosition().toPoint()
-                self._drag_window_pos = self.pos()
-                return False  # Don't consume, let context menus work too
-            # Left-click on title bar area (y < 40)
-            elif event.button() == Qt.MouseButton.LeftButton:
-                # Map to window coordinates
-                local_pos = self.mapFromGlobal(event.globalPosition().toPoint())
-                if local_pos.y() < 50 and local_pos.y() >= 0 and local_pos.x() >= 0 and local_pos.x() < self.width():
-                    self._drag_active = True
-                    self._drag_start_pos = event.globalPosition().toPoint()
-                    self._drag_window_pos = self.pos()
-                    return False
-        
-        elif event.type() == QEvent.Type.MouseMove:
-            if self._drag_active and self._drag_start_pos is not None:
-                # Check if right button or left button is held
-                if event.buttons() & (Qt.MouseButton.RightButton | Qt.MouseButton.LeftButton):
-                    delta = event.globalPosition().toPoint() - self._drag_start_pos
-                    self.move(self._drag_window_pos + delta)
-                    return True  # Consume the move event while dragging
-        
-        elif event.type() == QEvent.Type.MouseButtonRelease:
-            if event.button() in (Qt.MouseButton.RightButton, Qt.MouseButton.LeftButton):
-                self._drag_active = False
-                self._drag_start_pos = None
-                self._drag_window_pos = None
-        
-        elif event.type() == QEvent.Type.MouseButtonDblClick:
-            if event.button() == Qt.MouseButton.LeftButton:
-                local_pos = self.mapFromGlobal(event.globalPosition().toPoint())
-                if local_pos.y() < 50 and local_pos.y() >= 0:
-                    self._toggle_maximize()
-                    return True
-        
-        return super().eventFilter(obj, event)
+        """Create custom draggable title bar for borderless window."""
+        return DraggableTitleBar(self)
     
     def save_preset(self):
         """Save current settings as a preset."""

@@ -25,31 +25,34 @@ class DropArea(QWidget):
     def setup_ui(self):
         """Set up the drop area UI."""
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(10, 10, 10, 10)
+        layout.setContentsMargins(12, 12, 12, 12)
+        layout.setSpacing(12)
         
         # Drop zone
         self.drop_zone = QFrame()
-        self.drop_zone.setMinimumHeight(150)
+        self.drop_zone.setMinimumHeight(140)
         self.drop_zone.setStyleSheet("""
             QFrame {
-                border: 2px dashed #555;
-                border-radius: 10px;
-                background-color: #2a2a2a;
+                border: 2px dashed #404040;
+                border-radius: 12px;
+                background: #1e1e1e;
             }
             QFrame:hover {
-                border-color: #4285f4;
-                background-color: #2d2d2d;
+                border-color: #4a9eff;
+                background: #222;
             }
         """)
         
         drop_layout = QVBoxLayout(self.drop_zone)
         drop_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        drop_layout.setSpacing(8)
         
         self.drop_label = QLabel("Drop files here")
         self.drop_label.setStyleSheet("""
             QLabel {
-                font-size: 18px;
-                color: #888;
+                font-size: 16px;
+                font-weight: 500;
+                color: #666;
                 border: none;
                 background: transparent;
             }
@@ -57,11 +60,11 @@ class DropArea(QWidget):
         self.drop_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         drop_layout.addWidget(self.drop_label)
         
-        self.drop_hint = QLabel("or click 'Add Files' button")
+        self.drop_hint = QLabel("Video or Image files")
         self.drop_hint.setStyleSheet("""
             QLabel {
                 font-size: 12px;
-                color: #666;
+                color: #555;
                 border: none;
                 background: transparent;
             }
@@ -71,17 +74,52 @@ class DropArea(QWidget):
         
         layout.addWidget(self.drop_zone)
         
+        # Add Files / Clear buttons under drop zone
+        action_btn_layout = QHBoxLayout()
+        action_btn_layout.setSpacing(8)
+        
+        btn_style = """
+            QPushButton {
+                background: #2a2a2a;
+                color: #aaa;
+                border: none;
+                border-radius: 6px;
+                padding: 8px 20px;
+                font-size: 12px;
+                font-weight: 500;
+            }
+            QPushButton:hover {
+                background: #363636;
+                color: #fff;
+            }
+        """
+        
+        self.add_files_btn = QPushButton("+ Add Files")
+        self.add_files_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.add_files_btn.setStyleSheet(btn_style)
+        action_btn_layout.addWidget(self.add_files_btn)
+        
+        self.clear_btn = QPushButton("Clear")
+        self.clear_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.clear_btn.setStyleSheet(btn_style)
+        self.clear_btn.clicked.connect(self.clear_files)
+        action_btn_layout.addWidget(self.clear_btn)
+        
+        action_btn_layout.addStretch()
+        layout.addLayout(action_btn_layout)
+        
         # File list header
         header_layout = QHBoxLayout()
+        header_layout.setContentsMargins(4, 0, 4, 0)
         
-        files_label = QLabel("Files to Convert")
-        files_label.setStyleSheet("font-weight: bold; font-size: 14px;")
+        files_label = QLabel("Files")
+        files_label.setStyleSheet("font-weight: 600; font-size: 13px; color: #888;")
         header_layout.addWidget(files_label)
         
         header_layout.addStretch()
         
         self.count_label = QLabel("0 files")
-        self.count_label.setStyleSheet("color: #888;")
+        self.count_label.setStyleSheet("color: #555; font-size: 12px;")
         header_layout.addWidget(self.count_label)
         
         layout.addLayout(header_layout)
@@ -89,22 +127,28 @@ class DropArea(QWidget):
         # File list
         self.file_list = QListWidget()
         self.file_list.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
-        self.file_list.setAlternatingRowColors(True)
+        self.file_list.setAlternatingRowColors(False)
         self.file_list.setStyleSheet("""
             QListWidget {
-                background-color: #252525;
-                border: 1px solid #3a3a3a;
-                border-radius: 5px;
+                background: #1e1e1e;
+                border: 1px solid #333;
+                border-radius: 8px;
+                outline: none;
             }
             QListWidget::item {
-                padding: 8px;
-                border-bottom: 1px solid #333;
+                padding: 10px 12px;
+                border-bottom: 1px solid #2a2a2a;
+                color: #ccc;
+            }
+            QListWidget::item:last-child {
+                border-bottom: none;
             }
             QListWidget::item:selected {
-                background-color: #4285f4;
+                background: #333;
+                color: #fff;
             }
-            QListWidget::item:alternate {
-                background-color: #2a2a2a;
+            QListWidget::item:hover:!selected {
+                background: #282828;
             }
         """)
         layout.addWidget(self.file_list)
@@ -112,7 +156,22 @@ class DropArea(QWidget):
         # Buttons
         btn_layout = QHBoxLayout()
         
-        self.remove_btn = QPushButton("Remove Selected")
+        self.remove_btn = QPushButton("Remove")
+        self.remove_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.remove_btn.setStyleSheet("""
+            QPushButton {
+                background: transparent;
+                color: #888;
+                border: 1px solid #404040;
+                border-radius: 6px;
+                padding: 8px 16px;
+                font-size: 12px;
+            }
+            QPushButton:hover {
+                background: #333;
+                color: #ccc;
+            }
+        """)
         self.remove_btn.clicked.connect(self.remove_selected)
         btn_layout.addWidget(self.remove_btn)
         
@@ -126,9 +185,9 @@ class DropArea(QWidget):
             event.acceptProposedAction()
             self.drop_zone.setStyleSheet("""
                 QFrame {
-                    border: 2px dashed #4285f4;
-                    border-radius: 10px;
-                    background-color: #353535;
+                    border: 2px dashed #4a9eff;
+                    border-radius: 12px;
+                    background: #252525;
                 }
             """)
     
@@ -136,13 +195,13 @@ class DropArea(QWidget):
         """Handle drag leave event."""
         self.drop_zone.setStyleSheet("""
             QFrame {
-                border: 2px dashed #555;
-                border-radius: 10px;
-                background-color: #2a2a2a;
+                border: 2px dashed #404040;
+                border-radius: 12px;
+                background: #1e1e1e;
             }
             QFrame:hover {
-                border-color: #4285f4;
-                background-color: #2d2d2d;
+                border-color: #4a9eff;
+                background: #222;
             }
         """)
     
