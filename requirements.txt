@@ -5,5 +5,5 @@ pillow>=10.0.0
 numpy>=1.24.0
 pyperclip>=1.8.0
 
-# Note: OpenImageIO and OpenColorIO Python bindings
-# are provided by system builds, not pip packages
+OpenImageIO>=2.5.11.0
+PyOpenColorIO>=2.3.0

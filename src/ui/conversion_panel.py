@@ -451,9 +451,80 @@ class ConversionPanel(QWidget):
             "ACES 1.3 (System Default)",
             "Custom..."
         ])
+        self.ocio_config_combo.currentTextChanged.connect(self.update_ocio_config_visibility)
         color_card.add_row("OCIO Config", self.ocio_config_combo)
+
+        ocio_path_widget = QWidget()
+        ocio_path_widget.setStyleSheet("background: transparent;")
+        ocio_path_layout = QHBoxLayout(ocio_path_widget)
+        ocio_path_layout.setContentsMargins(0, 0, 0, 0)
+        ocio_path_layout.setSpacing(8)
+
+        self.ocio_config_path = QLineEdit()
+        self.ocio_config_path.setStyleSheet(self.INPUT_STYLE)
+        self.ocio_config_path.setPlaceholderText("/path/to/config.ocio")
+        ocio_path_layout.addWidget(self.ocio_config_path)
+
+        ocio_browse_btn = QPushButton("Browse")
+        ocio_browse_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        ocio_browse_btn.setStyleSheet("""
+            QPushButton {
+                background: #2a2a2a;
+                border: 1px solid #383838;
+                border-radius: 8px;
+                padding: 10px 16px;
+                color: #aaa;
+                font-size: 12px;
+            }
+            QPushButton:hover {
+                background: #363636;
+                color: #fff;
+            }
+        """)
+        ocio_browse_btn.clicked.connect(self.browse_ocio_config)
+        ocio_path_layout.addWidget(ocio_browse_btn)
+
+        self.ocio_path_row = ocio_path_widget
+        color_card.add_row("Config Path", self.ocio_path_row)
         
         layout.addWidget(color_card)
+        self.update_ocio_config_visibility(self.ocio_config_combo.currentText())
+
+        # Advanced paths card
+        advanced_card = SectionCard("Advanced Paths", "#64748b")
+
+        oiio_path_widget = QWidget()
+        oiio_path_widget.setStyleSheet("background: transparent;")
+        oiio_path_layout = QHBoxLayout(oiio_path_widget)
+        oiio_path_layout.setContentsMargins(0, 0, 0, 0)
+        oiio_path_layout.setSpacing(8)
+
+        self.oiio_python_path = QLineEdit()
+        self.oiio_python_path.setStyleSheet(self.INPUT_STYLE)
+        self.oiio_python_path.setPlaceholderText("Directory containing OpenImageIO Python module")
+        oiio_path_layout.addWidget(self.oiio_python_path)
+
+        oiio_browse_btn = QPushButton("Browse")
+        oiio_browse_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        oiio_browse_btn.setStyleSheet("""
+            QPushButton {
+                background: #2a2a2a;
+                border: 1px solid #383838;
+                border-radius: 8px;
+                padding: 10px 16px;
+                color: #aaa;
+                font-size: 12px;
+            }
+            QPushButton:hover {
+                background: #363636;
+                color: #fff;
+            }
+        """)
+        oiio_browse_btn.clicked.connect(self.browse_oiio_path)
+        oiio_path_layout.addWidget(oiio_browse_btn)
+
+        advanced_card.add_row("OpenImageIO", oiio_path_widget)
+        layout.addWidget(advanced_card)
         
         # EXR options card
         self.exr_card = SectionCard("EXR Options", "#f59e0b")
@@ -631,6 +702,12 @@ class ConversionPanel(QWidget):
             self.bit_depth_combo.addItems(["8-bit"])
         else:
             self.bit_depth_combo.addItems(["8-bit", "16-bit Integer"])
+
+    def update_ocio_config_visibility(self, value: str):
+        """Show/hide OCIO config path based on selection."""
+        show_custom = value == "Custom..."
+        if hasattr(self, "ocio_path_row"):
+            self.ocio_path_row.setVisible(show_custom)
     
     def on_container_changed(self, container: str):
         """Update codec options based on selected container."""
@@ -685,6 +762,24 @@ class ConversionPanel(QWidget):
         folder = QFileDialog.getExistingDirectory(self, "Select Output Folder")
         if folder:
             self.output_path.setText(folder)
+
+    def browse_ocio_config(self):
+        """Browse for a custom OCIO config file."""
+        file_path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Select OCIO Config",
+            "",
+            "OCIO Config (*.ocio);;All Files (*)"
+        )
+        if file_path:
+            self.ocio_config_path.setText(file_path)
+            self.ocio_config_combo.setCurrentText("Custom...")
+
+    def browse_oiio_path(self):
+        """Browse for OpenImageIO Python module directory."""
+        folder = QFileDialog.getExistingDirectory(self, "Select OpenImageIO Module Folder")
+        if folder:
+            self.oiio_python_path.setText(folder)
     
     def browse_output_image(self):
         """Browse for output folder (image)."""
@@ -717,6 +812,8 @@ class ConversionPanel(QWidget):
                 "input_colorspace": self.input_colorspace_combo.currentText(),
                 "output_colorspace": self.output_colorspace_combo.currentText(),
                 "ocio_config": self.ocio_config_combo.currentText(),
+                "ocio_config_path": self.ocio_config_path.text() if hasattr(self, "ocio_config_path") else "",
+                "oiio_python_path": self.oiio_python_path.text() if hasattr(self, "oiio_python_path") else "",
                 "mipmap": self.mipmap_check.isChecked() if hasattr(self, 'mipmap_check') else False,
                 "tile_size": self.tile_size_combo.currentText() if hasattr(self, 'tile_size_combo') else "Scanline",
                 "jpeg_quality": self.jpeg_quality_slider.value() if hasattr(self, 'jpeg_quality_slider') else 95,

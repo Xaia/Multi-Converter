@@ -3,6 +3,8 @@ Multi-Converter - Image Converter Module
 """
 import os
 import time
+import sys
+import importlib
 from pathlib import Path
 from typing import Optional, Callable
 from dataclasses import dataclass
@@ -20,6 +22,10 @@ except ImportError:
     OCIO_AVAILABLE = False
 
 import numpy as np
+
+from ..core.logger import get_logger
+
+logger = get_logger(__name__)
 
 
 @dataclass
@@ -78,6 +84,62 @@ class ImageConverter:
     def __init__(self):
         self.ocio_config = None
         self._init_ocio()
+
+    def _ensure_oiio(self, settings: Optional[dict] = None) -> bool:
+        """Ensure OpenImageIO is available, optionally using a custom module path."""
+        global OIIO_AVAILABLE, oiio
+
+        if OIIO_AVAILABLE:
+            return True
+
+        custom_path = (settings or {}).get("oiio_python_path")
+        if custom_path:
+            try:
+                custom_path = str(Path(custom_path))
+                if custom_path not in sys.path:
+                    sys.path.insert(0, custom_path)
+            except Exception as e:
+                logger.exception("Invalid OpenImageIO path: %s", e)
+
+        try:
+            oiio = importlib.import_module("OpenImageIO")
+            OIIO_AVAILABLE = True
+            self.BIT_DEPTHS = {
+                "8-bit": oiio.UINT8,
+                "16-bit Integer": oiio.UINT16,
+                "16-bit Half Float": oiio.HALF,
+                "32-bit Float": oiio.FLOAT,
+            }
+            return True
+        except Exception as e:
+            logger.exception("Failed to import OpenImageIO: %s", e)
+            return False
+
+    def _ensure_ocio_config(self, settings: Optional[dict] = None) -> Optional[str]:
+        """Ensure OCIO config is loaded. Returns error string if any."""
+        if not OCIO_AVAILABLE:
+            return None
+
+        settings = settings or {}
+        if settings.get("ocio_config") != "Custom...":
+            if self.ocio_config is None:
+                self._init_ocio()
+            return None
+
+        config_path = settings.get("ocio_config_path")
+        if not config_path:
+            return "Custom OCIO config path is empty"
+
+        try:
+            config_path = str(Path(config_path))
+            if not Path(config_path).exists():
+                return f"OCIO config not found: {config_path}"
+            os.environ["OCIO"] = config_path
+            self.ocio_config = ocio.Config.CreateFromFile(config_path)
+            return None
+        except Exception as e:
+            logger.exception("Failed to load OCIO config from %s", config_path)
+            return f"Failed to load OCIO config: {e}"
     
     def _init_ocio(self):
         """Initialize OCIO configuration."""
@@ -194,7 +256,7 @@ class ImageConverter:
             return pixels
             
         except Exception as e:
-            print(f"OCIO transform error: {e}")
+            logger.exception("OCIO transform error: %s", e)
             return pixels
     
     def _format_time(self, seconds: float) -> str:
@@ -229,8 +291,12 @@ class ImageConverter:
         Returns:
             dict with 'success', 'output_path', 'error' keys
         """
-        if not OIIO_AVAILABLE:
-            return {"success": False, "output_path": None, "error": "OpenImageIO not available"}
+        if not self._ensure_oiio(settings):
+            return {
+                "success": False,
+                "output_path": None,
+                "error": "OpenImageIO not available. Set a custom OpenImageIO path in Image settings.",
+            }
         
         start_time = time.time()
         
@@ -247,17 +313,35 @@ class ImageConverter:
             progress_callback(0, f"Reading: {input_file.name}")
         
         try:
+            # Ensure output directory exists
+            try:
+                Path(output_dir).mkdir(parents=True, exist_ok=True)
+            except Exception as e:
+                logger.exception("Failed to create output directory: %s", output_dir)
+                return {"success": False, "output_path": None, "error": f"Invalid output path: {e}"}
+
+            # Ensure OCIO config if needed
+            ocio_error = self._ensure_ocio_config(settings)
+            if ocio_error:
+                return {"success": False, "output_path": None, "error": ocio_error}
+
             # Read input image
             buf = oiio.ImageBuf(input_path)
             if buf.has_error:
-                return {"success": False, "output_path": None, "error": buf.geterror()}
+                err = buf.geterror()
+                logger.error("OIIO read error for %s: %s", input_path, err)
+                return {"success": False, "output_path": None, "error": err}
             
             if progress_callback:
                 progress_callback(20, "Processing color space...")
             
             # Get pixels for color transform
             spec = buf.spec()
-            pixels = buf.get_pixels(oiio.FLOAT)
+            try:
+                pixels = buf.get_pixels(oiio.FLOAT)
+            except Exception as e:
+                logger.exception("Failed to read pixels for %s", input_path)
+                return {"success": False, "output_path": None, "error": f"Failed to read pixels: {e}"}
             
             # Detect input color space
             input_cs = settings.get("input_colorspace", "Auto-detect")
@@ -308,15 +392,18 @@ class ImageConverter:
             out_buf.set_pixels(oiio.ROI.All, pixels)
             
             # Handle mipmaps for EXR
+            write_ok = True
             if out_format == "exr" and settings.get("mipmap", False):
                 # Write with mipmaps
-                out_buf.write(output_path, oiio.FLOAT, "openexr")
+                write_ok = out_buf.write(output_path, oiio.FLOAT, "openexr")
                 # Note: Full mipmap generation would require oiio.ImageBufAlgo.make_texture
             else:
-                out_buf.write(output_path)
+                write_ok = out_buf.write(output_path)
             
-            if out_buf.has_error:
-                return {"success": False, "output_path": None, "error": out_buf.geterror()}
+            if not write_ok or out_buf.has_error:
+                err = out_buf.geterror() or "Failed to write output"
+                logger.error("OIIO write error for %s: %s", output_path, err)
+                return {"success": False, "output_path": None, "error": err}
             
             # Calculate elapsed time
             total_elapsed = time.time() - start_time
@@ -334,6 +421,7 @@ class ImageConverter:
             }
             
         except Exception as e:
+            logger.exception("Image conversion failed for %s", input_path)
             return {"success": False, "output_path": None, "error": str(e)}
     
     def get_available_colorspaces(self) -> list:

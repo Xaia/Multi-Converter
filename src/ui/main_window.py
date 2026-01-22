@@ -21,6 +21,7 @@ from .conversion_panel import ConversionPanel
 from ..converters.video_converter import VideoConverter
 from ..converters.image_converter import ImageConverter
 from ..core.job_queue import JobQueue, JobType, JobStatus
+from ..core.logger import get_logger, get_log_path
 
 class DraggableTitleBar(QWidget):
     """Custom draggable title bar for borderless window - Wayland compatible."""
@@ -159,6 +160,8 @@ class MainWindow(QMainWindow):
         
         # Conversion timing
         self._conversion_start_time = None
+        self._failed_jobs = []
+        self._logger = get_logger(__name__)
         
         # Ensure presets directory exists
         self.PRESETS_DIR.mkdir(parents=True, exist_ok=True)
@@ -582,6 +585,8 @@ class MainWindow(QMainWindow):
             return
         
         self._conversion_start_time = time.time()
+        self._failed_jobs = []
+        self._logger.info("Starting conversion of %s file(s)", len(files))
         self.done_label.setVisible(False)
         self.progress_bar.setVisible(True)
         self.progress_bar.setValue(0)
@@ -629,6 +634,7 @@ class MainWindow(QMainWindow):
         if success:
             self.statusbar.showMessage(f"✓ Completed: {filename}")
         else:
+            self._failed_jobs.append((filename, message))
             self.statusbar.showMessage(f"✗ Failed: {filename} - {message}")
     
     def _on_queue_completed(self):
@@ -646,9 +652,28 @@ class MainWindow(QMainWindow):
             self.done_label.setVisible(True)
         
         stats = self.job_queue.get_stats()
+        self._logger.info(
+            "Queue completed: %s completed, %s failed",
+            stats.completed_jobs,
+            stats.failed_jobs,
+        )
         self.statusbar.showMessage(
             f"Done! {stats.completed_jobs} completed, {stats.failed_jobs} failed"
         )
+
+        if self._failed_jobs:
+            log_path = get_log_path()
+            error_lines = "\n".join(
+                f"• {name}: {msg}" for name, msg in self._failed_jobs[:5]
+            )
+            more = "" if len(self._failed_jobs) <= 5 else f"\n...and {len(self._failed_jobs) - 5} more"
+            QMessageBox.warning(
+                self,
+                "Conversion Errors",
+                "Some files failed to convert:\n\n"
+                f"{error_lines}{more}\n\n"
+                f"See the log for details:\n{log_path}"
+            )
     
     def _format_elapsed_time(self, seconds: float) -> str:
         """Format elapsed time into human-readable string."""
@@ -773,6 +798,14 @@ class MainWindow(QMainWindow):
             panel.input_colorspace_combo.setCurrentText(settings["input_colorspace"])
         if "output_colorspace" in settings:
             panel.output_colorspace_combo.setCurrentText(settings["output_colorspace"])
+        if "ocio_config" in settings:
+            panel.ocio_config_combo.setCurrentText(settings["ocio_config"])
+        if "ocio_config_path" in settings and hasattr(panel, "ocio_config_path"):
+            panel.ocio_config_path.setText(settings["ocio_config_path"])
+            if settings.get("ocio_config_path"):
+                panel.ocio_config_combo.setCurrentText("Custom...")
+        if "oiio_python_path" in settings and hasattr(panel, "oiio_python_path"):
+            panel.oiio_python_path.setText(settings["oiio_python_path"])
     
     def _refresh_presets_menu(self):
         """Refresh the presets menu with saved presets."""

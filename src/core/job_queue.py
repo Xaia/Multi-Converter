@@ -11,6 +11,10 @@ from dataclasses import dataclass, field
 from enum import Enum
 from concurrent.futures import ThreadPoolExecutor, Future
 
+from .logger import get_logger
+
+logger = get_logger(__name__)
+
 
 class JobStatus(Enum):
     """Job status enumeration."""
@@ -231,6 +235,8 @@ class JobQueue:
         job.status = JobStatus.RUNNING
         job.start_time = time.time()
         job.status_message = "Starting..."
+
+        logger.info("Starting job %s for %s", job.id, job.input_path)
         
         if self._on_job_started:
             self._on_job_started(job)
@@ -268,6 +274,8 @@ class JobQueue:
                 job.output_path = result.get("output_path")
                 job.progress = 100
                 job.status_message = "Completed"
+
+                logger.info("Completed job %s -> %s", job.id, job.output_path)
                 
                 if self._on_job_completed:
                     self._on_job_completed(job)
@@ -275,6 +283,8 @@ class JobQueue:
                 job.status = JobStatus.FAILED
                 job.error = result.get("error", "Unknown error")
                 job.status_message = f"Failed: {job.error}"
+
+                logger.error("Job %s failed: %s", job.id, job.error)
                 
                 if self._on_job_failed:
                     self._on_job_failed(job)
@@ -284,6 +294,8 @@ class JobQueue:
             job.status = JobStatus.FAILED
             job.error = str(e)
             job.status_message = f"Error: {e}"
+
+            logger.exception("Unhandled exception in job %s", job.id)
             
             if self._on_job_failed:
                 self._on_job_failed(job)
