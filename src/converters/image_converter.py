@@ -24,6 +24,7 @@ except ImportError:
 import numpy as np
 
 from ..core.logger import get_logger
+from ..core.color_detection import ColorSpaceDetector
 
 logger = get_logger(__name__)
 
@@ -80,9 +81,36 @@ class ImageConverter:
         "ACES2065-1",
         "Raw",
     ]
+
+    # Map UI names to common OCIO config names (ACES 1.3)
+    OCIO_NAME_MAP = {
+        "sRGB - Texture": ["Utility - sRGB - Texture", "srgb_texture"],
+        "Linear Rec.709 (sRGB)": ["Utility - Linear - sRGB", "Utility - Linear - Rec.709", "lin_srgb"],
+        "sRGB - Display": ["Output - sRGB", "Output - Rec.709"],
+        "ACEScg": ["ACEScg", "ACES - ACEScg", "lin_ap1_scene"],
+        "ACES2065-1": ["ACES2065-1", "ACES - ACES2065-1"],
+        "Raw": ["Raw", "Utility - Raw"],
+    }
+
+    # Alias -> UI colorspace mapping
+    OCIO_ALIAS_MAP = {
+        "lin_ap1_scene": "ACEScg",
+        "lin_ap1": "ACEScg",
+        "acescg": "ACEScg",
+        "aces2065_1": "ACES2065-1",
+        "srgb_texture": "sRGB - Texture",
+        "srgb_tex": "sRGB - Texture",
+        "lin_srgb": "Linear Rec.709 (sRGB)",
+        "srgb_display": "sRGB - Display",
+        "srgb-display": "sRGB - Display",
+        "srgb_rec709_scene": "sRGB - Display",
+        "rec1886_rec709_display": "sRGB - Display",
+        "raw": "Raw",
+    }
     
     def __init__(self):
         self.ocio_config = None
+        self._detector = ColorSpaceDetector()
         self._init_ocio()
 
     def _ensure_oiio(self, settings: Optional[dict] = None) -> bool:
@@ -188,29 +216,26 @@ class ImageConverter:
         except Exception as e:
             return {"error": str(e)}
     
-    def detect_colorspace(self, input_path: str) -> str:
-        """Detect color space from image metadata."""
+    def detect_colorspace(self, input_path: str, settings: Optional[dict] = None) -> str:
+        """Detect color space from image metadata and filename heuristics."""
+        settings = settings or {}
+        overrides = settings.get("colorspace_overrides", {})
+        if input_path in overrides:
+            return overrides[input_path]
+
         info = self.get_image_info(input_path)
         extra = info.get("extra_attribs", {})
-        
+
         # Check for OCIO color space attribute
         if "oiio:ColorSpace" in extra:
             return extra["oiio:ColorSpace"]
-        
+
         # Check for common EXR attributes
         if "chromaticities" in extra:
             return "ACES2065-1"  # Likely ACES if chromaticities present
-        
-        # Infer from file extension
-        ext = Path(input_path).suffix.lower()
-        if ext in [".jpg", ".jpeg", ".png"]:
-            return "sRGB - Texture"
-        elif ext == ".exr":
-            return "Linear Rec.709 (sRGB)"  # Common default
-        elif ext in [".tif", ".tiff"]:
-            return "sRGB - Texture"
-        
-        return "Raw"
+
+        detected = self._detector.detect(input_path, settings=settings, is_video=False)
+        return detected.colorspace
     
     def apply_colorspace_transform(self, pixels: np.ndarray, 
                                     input_cs: str, output_cs: str) -> np.ndarray:
@@ -218,15 +243,24 @@ class ImageConverter:
         if not OCIO_AVAILABLE or self.ocio_config is None:
             return pixels
         
-        if input_cs == output_cs or input_cs == "Raw" or output_cs == "Raw (No Conversion)":
+        if input_cs == output_cs or input_cs == "Raw" or output_cs.startswith("Raw"):
             return pixels
         
         # Clean up color space names
         output_cs = output_cs.replace(" (No Conversion)", "")
         
         try:
+            # Resolve colorspace names
+            resolved_input = self._resolve_ocio_colorspace(input_cs)
+            resolved_output = self._resolve_ocio_colorspace(output_cs)
+
+            if not resolved_input or not resolved_output:
+                raise ValueError(
+                    f"OCIO colorspace not found (input='{input_cs}', output='{output_cs}')"
+                )
+
             # Create processor
-            processor = self.ocio_config.getProcessor(input_cs, output_cs)
+            processor = self.ocio_config.getProcessor(resolved_input, resolved_output)
             cpu_processor = processor.getDefaultCPUProcessor()
             
             # Ensure float32 for OCIO processing
@@ -257,7 +291,74 @@ class ImageConverter:
             
         except Exception as e:
             logger.exception("OCIO transform error: %s", e)
-            return pixels
+            raise
+
+    def _resolve_ocio_colorspace(self, name: str) -> Optional[str]:
+        """Resolve UI colorspace name to OCIO config colorspace name."""
+        if self.ocio_config is None:
+            return name
+
+        alias_key = name.strip().lower()
+        alias_norm = "".join(ch if ch.isalnum() else "_" for ch in alias_key).strip("_")
+        if alias_key in self.OCIO_ALIAS_MAP:
+            name = self.OCIO_ALIAS_MAP[alias_key]
+        elif alias_norm in self.OCIO_ALIAS_MAP:
+            name = self.OCIO_ALIAS_MAP[alias_norm]
+
+        if self.ocio_config.getColorSpace(name) is not None:
+            return name
+
+        candidates = self.OCIO_NAME_MAP.get(name, [])
+        for candidate in candidates:
+            if self.ocio_config.getColorSpace(candidate) is not None:
+                return candidate
+
+        # Try to match against config aliases
+        for cs_name in self._get_colorspace_names():
+            cs = self.ocio_config.getColorSpace(cs_name)
+            if not cs:
+                continue
+            if hasattr(cs, "getAliases"):
+                try:
+                    aliases = list(cs.getAliases())
+                except Exception:
+                    aliases = []
+                for alias in aliases:
+                    if alias.strip().lower() == alias_key:
+                        return cs_name
+
+        # Fuzzy fallback by normalized name
+        def norm(text: str) -> str:
+            return "".join(ch for ch in text.lower() if ch.isalnum())
+
+        target = norm(name)
+        for cs_name in self._get_colorspace_names():
+            if norm(cs_name) == target:
+                return cs_name
+
+        return None
+
+    def _get_colorspace_names(self) -> list:
+        """Return list of colorspace names from OCIO config (v1/v2 compatible)."""
+        if self.ocio_config is None:
+            return []
+
+        if hasattr(self.ocio_config, "getColorSpaceNames"):
+            try:
+                return list(self.ocio_config.getColorSpaceNames())
+            except Exception:
+                pass
+
+        if hasattr(self.ocio_config, "getNumColorSpaces") and hasattr(self.ocio_config, "getColorSpaceNameByIndex"):
+            try:
+                return [
+                    self.ocio_config.getColorSpaceNameByIndex(i)
+                    for i in range(self.ocio_config.getNumColorSpaces())
+                ]
+            except Exception:
+                pass
+
+        return []
     
     def _format_time(self, seconds: float) -> str:
         """Format seconds into human-readable time string."""
@@ -277,6 +378,60 @@ class ImageConverter:
             return f"{secs}.{millis:03d}s"
         else:
             return f"{millis}ms"
+
+    def _colorspace_to_suffix(self, colorspace: str) -> str:
+        """Convert colorspace name to a filename-friendly suffix."""
+        if not colorspace:
+            return "converted"
+        text = colorspace.replace("(No Conversion)", "")
+        text = text.replace(" ", "-").replace(".", "")
+        text = text.replace("--", "-").replace("/", "-")
+        return text.strip("-").lower()
+
+    def _strip_colorspace_suffix(self, stem: str, settings: dict) -> str:
+        """Remove trailing colorspace suffixes from a filename stem."""
+        detection_settings = settings.get("color_detection", settings)
+        patterns = detection_settings.get("patterns", {})
+        custom_patterns = detection_settings.get("custom_patterns", {})
+
+        tokens = {
+            "raw", "srgb", "srgb-texture", "srgb_texture", "srgb-display", "srgb_display",
+            "lin", "linear", "lin-srgb", "lin_srgb", "rec709", "bt709",
+            "acescg", "aces2065-1", "aces2065_1", "aces2065", "aces",
+            "display", "rec1886", "rec1886-rec709", "rec1886_rec709",
+        }
+
+        for key in ["raw", "lin_srgb", "acescg", "srgb_texture"]:
+            value = patterns.get(key)
+            if value:
+                tokens.add(value.lstrip("_").replace(" ", "-").lower())
+        for key, values in custom_patterns.items():
+            for value in values or []:
+                tokens.add(value.replace(" ", "-").lower())
+
+        def normalize(text: str) -> str:
+            return text.replace(" ", "-").replace(".", "").lower()
+
+        cleaned = stem
+        while True:
+            match = False
+            for token in sorted(tokens, key=len, reverse=True):
+                if not token:
+                    continue
+                pattern = f"_{token}".lower()
+                if normalize(cleaned).endswith(pattern):
+                    cleaned = cleaned[:-(len(pattern))]
+                    match = True
+                    break
+                pattern = f"-{token}".lower()
+                if normalize(cleaned).endswith(pattern):
+                    cleaned = cleaned[:-(len(pattern))]
+                    match = True
+                    break
+            if not match:
+                break
+
+        return cleaned.rstrip("_- ")
     
     def convert(self, input_path: str, settings: dict,
                 progress_callback: Optional[Callable[[float, str], None]] = None) -> dict:
@@ -303,11 +458,7 @@ class ImageConverter:
         # Build output path
         input_file = Path(input_path)
         output_dir = settings.get("output_path") or str(input_file.parent)
-        suffix = settings.get("suffix", "_converted")
         out_format = self.FORMATS.get(settings.get("format", "EXR"), "exr")
-        
-        output_name = f"{input_file.stem}{suffix}.{out_format}"
-        output_path = os.path.join(output_dir, output_name)
         
         if progress_callback:
             progress_callback(0, f"Reading: {input_file.name}")
@@ -346,9 +497,22 @@ class ImageConverter:
             # Detect input color space
             input_cs = settings.get("input_colorspace", "Auto-detect")
             if input_cs == "Auto-detect":
-                input_cs = self.detect_colorspace(input_path)
+                input_cs = self.detect_colorspace(input_path, settings=settings)
             
             output_cs = settings.get("output_colorspace", "ACEScg")
+            if out_format in ["jpg", "jpeg"] and output_cs in ["ACEScg", "ACES2065-1"]:
+                output_cs = "sRGB - Display"
+
+            # Determine output suffix
+            user_suffix = settings.get("suffix", "").strip()
+            if user_suffix:
+                suffix = user_suffix if user_suffix.startswith("_") else f"_{user_suffix}"
+            else:
+                suffix = f"_{self._colorspace_to_suffix(output_cs)}"
+
+            base_stem = self._strip_colorspace_suffix(input_file.stem, settings)
+            output_name = f"{base_stem}{suffix}.{out_format}"
+            output_path = os.path.join(output_dir, output_name)
             
             if progress_callback:
                 progress_callback(40, f"Converting: {input_cs} → {output_cs}")
@@ -378,7 +542,8 @@ class ImageConverter:
                     out_spec.tile_height = size
                 
                 # Set color space attribute
-                out_spec.attribute("oiio:ColorSpace", output_cs.replace(" (No Conversion)", ""))
+                if not output_cs.startswith("Raw"):
+                    out_spec.attribute("oiio:ColorSpace", output_cs.replace(" (No Conversion)", ""))
                 
             elif out_format == "jpg":
                 quality = settings.get("jpeg_quality", 95)

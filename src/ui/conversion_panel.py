@@ -426,6 +426,7 @@ class ConversionPanel(QWidget):
         self.input_colorspace_combo.addItems([
             "Auto-detect",
             "sRGB - Texture",
+            "sRGB - Display",
             "Linear Rec.709 (sRGB)",
             "ACEScg",
             "ACES2065-1",
@@ -667,7 +668,7 @@ class ConversionPanel(QWidget):
         
         self.image_suffix_edit = QLineEdit()
         self.image_suffix_edit.setStyleSheet(self.INPUT_STYLE)
-        self.image_suffix_edit.setPlaceholderText("_converted")
+        self.image_suffix_edit.setPlaceholderText("Auto (output colorspace)")
         output_card.add_row("Suffix", self.image_suffix_edit)
         
         layout.addWidget(output_card)
@@ -700,6 +701,7 @@ class ConversionPanel(QWidget):
             self.bit_depth_combo.addItems(["16-bit Half Float", "32-bit Float"])
         elif is_jpeg:
             self.bit_depth_combo.addItems(["8-bit"])
+            self.output_colorspace_combo.setCurrentText("sRGB - Display")
         else:
             self.bit_depth_combo.addItems(["8-bit", "16-bit Integer"])
 
@@ -818,5 +820,5 @@ class ConversionPanel(QWidget):
                 "tile_size": self.tile_size_combo.currentText() if hasattr(self, 'tile_size_combo') else "Scanline",
                 "jpeg_quality": self.jpeg_quality_slider.value() if hasattr(self, 'jpeg_quality_slider') else 95,
                 "output_path": self.image_output_path.text(),
-                "suffix": self.image_suffix_edit.text() or "_converted"
+                "suffix": self.image_suffix_edit.text().strip()
             }

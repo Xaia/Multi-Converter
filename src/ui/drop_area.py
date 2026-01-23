@@ -4,7 +4,7 @@ Multi-Converter - Drop Area Widget
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, 
     QListWidget, QListWidgetItem, QFrame, QPushButton,
-    QAbstractItemView
+    QAbstractItemView, QSizePolicy, QMenu, QInputDialog
 )
 from PyQt6.QtCore import Qt, pyqtSignal
 from PyQt6.QtGui import QDragEnterEvent, QDropEvent, QIcon
@@ -19,6 +19,8 @@ class DropArea(QWidget):
     def __init__(self):
         super().__init__()
         self.files = []
+        self._colorspace_detector = None
+        self._colorspace_overrides = {}
         self.setup_ui()
         self.setAcceptDrops(True)
     
@@ -128,6 +130,9 @@ class DropArea(QWidget):
         self.file_list = QListWidget()
         self.file_list.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.file_list.setAlternatingRowColors(False)
+        self.file_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.file_list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.file_list.customContextMenuRequested.connect(self._show_context_menu)
         self.file_list.setStyleSheet("""
             QListWidget {
                 background: #1e1e1e;
@@ -136,7 +141,7 @@ class DropArea(QWidget):
                 outline: none;
             }
             QListWidget::item {
-                padding: 10px 12px;
+                padding: 0px;
                 border-bottom: 1px solid #2a2a2a;
                 color: #ccc;
             }
@@ -231,18 +236,25 @@ class DropArea(QWidget):
             if file_path not in self.files:
                 self.files.append(file_path)
                 
-                # Create list item
+                # Create list item with custom widget
                 item = QListWidgetItem()
                 filename = os.path.basename(file_path)
                 ext = os.path.splitext(filename)[1].upper()
                 size = os.path.getsize(file_path)
                 size_str = self.format_size(size)
-                
-                item.setText(f"{filename}  ({ext}, {size_str})")
+                display_text = f"{filename}  ({ext}, {size_str})"
+
                 item.setData(Qt.ItemDataRole.UserRole, file_path)
                 item.setToolTip(file_path)
-                
+
+                widget = FileItemWidget(display_text)
+                if self._colorspace_detector:
+                    cs_name, cs_color = self._get_colorspace_for_file(file_path)
+                    widget.set_colorspace(cs_name, cs_color)
+
+                item.setSizeHint(widget.sizeHint())
                 self.file_list.addItem(item)
+                self.file_list.setItemWidget(item, widget)
         
         self.update_count()
         self.files_changed.emit(self.files)
@@ -264,6 +276,87 @@ class DropArea(QWidget):
         self.file_list.clear()
         self.update_count()
         self.files_changed.emit(self.files)
+
+    def set_colorspace_detector(self, detector):
+        """Set a detector callback: (path) -> (colorspace, color)."""
+        self._colorspace_detector = detector
+
+    def get_colorspace_overrides(self) -> dict:
+        """Get colorspace override mapping (path -> colorspace name)."""
+        return {path: cs for path, (cs, _color) in self._colorspace_overrides.items()}
+
+    def refresh_colorspace_indicators(self):
+        """Refresh colorspace indicators for all items."""
+        if not self._colorspace_detector:
+            return
+        for i in range(self.file_list.count()):
+            item = self.file_list.item(i)
+            widget = self.file_list.itemWidget(item)
+            if not item or not widget:
+                continue
+            file_path = item.data(Qt.ItemDataRole.UserRole)
+            cs_name, cs_color = self._get_colorspace_for_file(file_path)
+            widget.set_colorspace(cs_name, cs_color)
+
+    def _get_colorspace_for_file(self, file_path: str):
+        if file_path in self._colorspace_overrides:
+            return self._colorspace_overrides[file_path]
+        if not self._colorspace_detector:
+            return ("Auto", "#6b7280")
+        return self._colorspace_detector(file_path)
+
+    def _show_context_menu(self, pos):
+        item = self.file_list.itemAt(pos)
+        if not item:
+            return
+        file_path = item.data(Qt.ItemDataRole.UserRole)
+        widget = self.file_list.itemWidget(item)
+
+        menu = QMenu(self)
+        auto_action = menu.addAction("Auto-detect")
+
+        menu.addSeparator()
+        common_spaces = [
+            "ACEScg",
+            "ACES2065-1",
+            "sRGB - Texture",
+            "Linear Rec.709 (sRGB)",
+            "sRGB - Display",
+            "Raw",
+        ]
+        actions = {}
+        for cs in common_spaces:
+            actions[cs] = menu.addAction(cs)
+
+        menu.addSeparator()
+        custom_action = menu.addAction("Custom...")
+
+        selected = menu.exec(self.file_list.mapToGlobal(pos))
+        if not selected:
+            return
+
+        if selected == auto_action:
+            if file_path in self._colorspace_overrides:
+                del self._colorspace_overrides[file_path]
+            if widget:
+                cs_name, cs_color = self._get_colorspace_for_file(file_path)
+                widget.set_colorspace(cs_name, cs_color)
+            return
+
+        if selected == custom_action:
+            cs, ok = QInputDialog.getText(self, "Custom Color Space", "Enter color space name:")
+            if ok and cs:
+                self._colorspace_overrides[file_path] = (cs, "#eab308")
+                if widget:
+                    widget.set_colorspace(cs, "#eab308")
+            return
+
+        for cs_name, action in actions.items():
+            if selected == action:
+                self._colorspace_overrides[file_path] = (cs_name, "#eab308")
+                if widget:
+                    widget.set_colorspace(cs_name, "#eab308")
+                return
     
     def get_files(self) -> list:
         """Get the list of files."""
@@ -282,3 +375,43 @@ class DropArea(QWidget):
                 return f"{size:.1f} {unit}"
             size /= 1024
         return f"{size:.1f} PB"
+
+
+class FileItemWidget(QWidget):
+    """Custom list item widget with colorspace indicator."""
+
+    def __init__(self, text: str):
+        super().__init__()
+        self.setStyleSheet("background: transparent;")
+        self.setMinimumHeight(28)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(12, 6, 12, 6)
+        layout.setSpacing(8)
+
+        self._full_text = text
+        self.label = QLabel(text)
+        self.label.setStyleSheet("color: #e5e7eb; font-size: 12px;")
+        self.label.setMinimumWidth(0)
+        self.label.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        layout.addWidget(self.label, 1)
+
+        self.dot = QLabel("●")
+        self.dot.setStyleSheet("color: #6b7280; font-size: 10px;")
+        layout.addWidget(self.dot, 0)
+
+        self.cs_label = QLabel("Auto")
+        self.cs_label.setStyleSheet("color: #888; font-size: 11px;")
+        layout.addWidget(self.cs_label, 0)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        metrics = self.label.fontMetrics()
+        available = max(0, self.label.width())
+        elided = metrics.elidedText(self._full_text, Qt.TextElideMode.ElideRight, available)
+        self.label.setText(elided)
+
+    def set_colorspace(self, name: str, color: str):
+        self.cs_label.setText(name)
+        self.dot.setStyleSheet(f"color: {color}; font-size: 10px;")

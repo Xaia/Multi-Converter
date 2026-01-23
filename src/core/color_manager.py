@@ -62,8 +62,10 @@ class ColorManager:
         """Get list of all color space names."""
         if not self.is_available():
             return []
-        
+
         try:
+            if hasattr(self.config, "getColorSpaceNames"):
+                return list(self.config.getColorSpaceNames())
             return [
                 self.config.getColorSpaceNameByIndex(i)
                 for i in range(self.config.getNumColorSpaces())
@@ -130,8 +132,7 @@ class ColorManager:
         
         try:
             scene_cs = []
-            for i in range(self.config.getNumColorSpaces()):
-                cs_name = self.config.getColorSpaceNameByIndex(i)
+            for cs_name in self.get_colorspaces():
                 cs = self.config.getColorSpace(cs_name)
                 if cs and not cs.isData():
                     # Check if it's scene-referred (linear-ish)
@@ -151,8 +152,7 @@ class ColorManager:
         
         try:
             texture_cs = []
-            for i in range(self.config.getNumColorSpaces()):
-                cs_name = self.config.getColorSpaceNameByIndex(i)
+            for cs_name in self.get_colorspaces():
                 if "Texture" in cs_name or "sRGB" in cs_name:
                     texture_cs.append(cs_name)
             return texture_cs if texture_cs else ["sRGB - Texture"]
@@ -166,8 +166,7 @@ class ColorManager:
         
         try:
             display_cs = []
-            for i in range(self.config.getNumColorSpaces()):
-                cs_name = self.config.getColorSpaceNameByIndex(i)
+            for cs_name in self.get_colorspaces():
                 if "Display" in cs_name:
                     display_cs.append(cs_name)
             return display_cs if display_cs else ["sRGB - Display"]

@@ -10,7 +10,8 @@ from PyQt6.QtWidgets import (
     QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, 
     QTabWidget, QStatusBar, QSplitter,
     QFrame, QLabel, QPushButton, QProgressBar,
-    QInputDialog, QMessageBox, QFileDialog, QApplication
+    QInputDialog, QMessageBox, QFileDialog, QApplication,
+    QDialog, QDialogButtonBox, QLineEdit
 )
 from PyQt6.QtCore import Qt, QTimer, pyqtSignal, QObject
 from PyQt6.QtGui import QAction, QMouseEvent
@@ -22,6 +23,7 @@ from ..converters.video_converter import VideoConverter
 from ..converters.image_converter import ImageConverter
 from ..core.job_queue import JobQueue, JobType, JobStatus
 from ..core.logger import get_logger, get_log_path
+from ..core.color_detection import ColorSpaceDetector, DEFAULT_COLOR_DETECTION_SETTINGS
 
 class DraggableTitleBar(QWidget):
     """Custom draggable title bar for borderless window - Wayland compatible."""
@@ -144,6 +146,7 @@ class MainWindow(QMainWindow):
     
     # Presets directory
     PRESETS_DIR = Path.home() / ".config" / "multi-converter" / "presets"
+    SETTINGS_FILE = Path.home() / ".config" / "multi-converter" / "settings.json"
     
     def __init__(self):
         super().__init__()
@@ -162,6 +165,8 @@ class MainWindow(QMainWindow):
         self._conversion_start_time = None
         self._failed_jobs = []
         self._logger = get_logger(__name__)
+        self._detector = ColorSpaceDetector()
+        self.app_settings = self._load_settings()
         
         # Ensure presets directory exists
         self.PRESETS_DIR.mkdir(parents=True, exist_ok=True)
@@ -322,6 +327,7 @@ class MainWindow(QMainWindow):
         
         # Connect Add Files button from drop area
         self.drop_area.add_files_btn.clicked.connect(self.open_files)
+        self.drop_area.set_colorspace_detector(self._detect_colorspace_for_file)
     
     def setup_ui(self):
         """Set up the main UI layout."""
@@ -517,6 +523,10 @@ class MainWindow(QMainWindow):
         clear_action = QAction("Clear All", self)
         clear_action.triggered.connect(self.clear_files)
         edit_menu.addAction(clear_action)
+
+        settings_action = QAction("Settings...", self)
+        settings_action.triggered.connect(self.open_settings)
+        edit_menu.addAction(settings_action)
         
         # Presets menu - will be populated by _refresh_presets_menu
         presets_menu = menubar.addMenu("Presets")
@@ -602,6 +612,8 @@ class MainWindow(QMainWindow):
             job_type = JobType.VIDEO
         else:
             settings = self.image_panel.get_settings()
+            settings["color_detection"] = self.app_settings.get("color_detection", {})
+            settings["colorspace_overrides"] = self.drop_area.get_colorspace_overrides()
             job_type = JobType.IMAGE
         
         # Clear previous jobs and add new ones
@@ -687,6 +699,44 @@ class MainWindow(QMainWindow):
             return f"{minutes}m {secs}s"
         else:
             return f"{secs}s"
+
+    def _load_settings(self) -> dict:
+        """Load application settings from disk."""
+        defaults = {"color_detection": DEFAULT_COLOR_DETECTION_SETTINGS}
+        try:
+            if self.SETTINGS_FILE.exists():
+                with open(self.SETTINGS_FILE, "r") as f:
+                    data = json.load(f)
+                defaults.update(data)
+        except Exception as e:
+            self._logger.error("Failed to load settings: %s", e)
+        return defaults
+
+    def _save_settings(self):
+        """Save application settings to disk."""
+        try:
+            self.SETTINGS_FILE.parent.mkdir(parents=True, exist_ok=True)
+            with open(self.SETTINGS_FILE, "w") as f:
+                json.dump(self.app_settings, f, indent=2)
+        except Exception as e:
+            self._logger.error("Failed to save settings: %s", e)
+
+    def _detect_colorspace_for_file(self, path: str):
+        """Detect colorspace for a file for list indicator."""
+        ext = Path(path).suffix.lower()
+        is_video = ext in [".mp4", ".mov", ".avi", ".mkv", ".webm"]
+        result = self._detector.detect(path, settings=self.app_settings, is_video=is_video)
+        color = self._detector.get_colorspace_color(result.colorspace)
+        return result.colorspace, color
+
+    def open_settings(self):
+        """Open the settings dialog."""
+        dialog = SettingsDialog(self.app_settings.get("color_detection", {}), self)
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            self.app_settings["color_detection"] = dialog.get_settings()
+            self._save_settings()
+            self.drop_area.refresh_colorspace_indicators()
+            self.statusbar.showMessage("Settings saved")
     
     def show_about(self):
         """Show about dialog."""
@@ -873,3 +923,103 @@ class MainWindow(QMainWindow):
                 action.triggered.connect(lambda checked, pf=preset_file: self.load_preset(pf))
             except Exception:
                 pass
+
+
+class SettingsDialog(QDialog):
+    """Application settings dialog."""
+
+    def __init__(self, color_settings: dict, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Settings")
+        self.setMinimumWidth(520)
+        self._settings = color_settings.copy()
+
+        layout = QVBoxLayout(self)
+
+        header = QLabel("Color Space Auto-Detection")
+        header.setStyleSheet("font-size: 14px; font-weight: 600; color: #e5e7eb;")
+        layout.addWidget(header)
+
+        help_text = QLabel(
+            "Add custom suffix mappings per bit depth. Format: suffix=Color Space, suffix2=Color Space\n"
+            "Example: _srgb=sRGB - Texture, _rec709=sRGB - Display"
+        )
+        help_text.setStyleSheet("color: #9ca3af; font-size: 11px;")
+        layout.addWidget(help_text)
+
+        layout.addWidget(QLabel("8-bit suffix map"))
+        self.suffix_8 = QLineEdit(self._settings.get("custom_suffix_map_8", ""))
+        self.suffix_8.setPlaceholderText("_srgb=sRGB - Texture, _rec709=sRGB - Display")
+        layout.addWidget(self.suffix_8)
+
+        layout.addWidget(QLabel("16-bit suffix map"))
+        self.suffix_16 = QLineEdit(self._settings.get("custom_suffix_map_16", ""))
+        self.suffix_16.setPlaceholderText("_lin=Linear Rec.709 (sRGB), _raw=Raw")
+        layout.addWidget(self.suffix_16)
+
+        layout.addWidget(QLabel("32-bit suffix map"))
+        self.suffix_32 = QLineEdit(self._settings.get("custom_suffix_map_32", ""))
+        self.suffix_32.setPlaceholderText("_acescg=ACEScg, _raw=Raw")
+        layout.addWidget(self.suffix_32)
+
+        pattern_header = QLabel("Filename Suffix Patterns")
+        pattern_header.setStyleSheet("margin-top: 6px; font-weight: 600; color: #e5e7eb;")
+        layout.addWidget(pattern_header)
+
+        patterns = self._settings.get("patterns", {})
+        self.raw_suffix = QLineEdit(patterns.get("raw", "_raw"))
+        self.lin_suffix = QLineEdit(patterns.get("lin_srgb", "_lin_srgb"))
+        self.aces_suffix = QLineEdit(patterns.get("acescg", "_acescg"))
+        self.srgb_suffix = QLineEdit(patterns.get("srgb_texture", "_srgb_texture"))
+        for label, widget in [
+            ("raw", self.raw_suffix),
+            ("lin_srgb", self.lin_suffix),
+            ("acescg", self.aces_suffix),
+            ("srgb_texture", self.srgb_suffix),
+        ]:
+            layout.addWidget(QLabel(label))
+            layout.addWidget(widget)
+
+        custom_header = QLabel("Custom Substrings (comma-separated)")
+        custom_header.setStyleSheet("margin-top: 6px; font-weight: 600; color: #e5e7eb;")
+        layout.addWidget(custom_header)
+        custom = self._settings.get("custom_patterns", {})
+        self.raw_custom = QLineEdit(", ".join(custom.get("raw", [])))
+        self.lin_custom = QLineEdit(", ".join(custom.get("lin_srgb", [])))
+        self.aces_custom = QLineEdit(", ".join(custom.get("acescg", [])))
+        self.srgb_custom = QLineEdit(", ".join(custom.get("srgb_texture", [])))
+        for label, widget in [
+            ("raw", self.raw_custom),
+            ("lin_srgb", self.lin_custom),
+            ("acescg", self.aces_custom),
+            ("srgb_texture", self.srgb_custom),
+        ]:
+            layout.addWidget(QLabel(label))
+            layout.addWidget(widget)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def get_settings(self) -> dict:
+        def split_csv(value: str) -> list:
+            return [v.strip() for v in value.split(",") if v.strip()]
+
+        return {
+            "custom_suffix_map_8": self.suffix_8.text().strip(),
+            "custom_suffix_map_16": self.suffix_16.text().strip(),
+            "custom_suffix_map_32": self.suffix_32.text().strip(),
+            "patterns": {
+                "raw": self.raw_suffix.text().strip() or "_raw",
+                "lin_srgb": self.lin_suffix.text().strip() or "_lin_srgb",
+                "acescg": self.aces_suffix.text().strip() or "_acescg",
+                "srgb_texture": self.srgb_suffix.text().strip() or "_srgb_texture",
+            },
+            "custom_patterns": {
+                "raw": split_csv(self.raw_custom.text()),
+                "lin_srgb": split_csv(self.lin_custom.text()),
+                "acescg": split_csv(self.aces_custom.text()),
+                "srgb_texture": split_csv(self.srgb_custom.text()),
+            },
+        }
