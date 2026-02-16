@@ -2,6 +2,7 @@
 Multi-Converter - Main Window
 """
 import json
+import csv
 import os
 import re
 import shutil
@@ -14,6 +15,7 @@ import tarfile
 import tempfile
 import time
 import urllib.request
+import urllib.error
 import zipfile
 from pathlib import Path
 
@@ -22,10 +24,12 @@ from PyQt6.QtWidgets import (
     QTabWidget, QStatusBar, QSplitter, QMenuBar,
     QFrame, QLabel, QPushButton, QProgressBar,
     QInputDialog, QMessageBox, QFileDialog, QApplication,
-    QDialog, QDialogButtonBox, QLineEdit, QFormLayout, QScrollArea
+    QDialog, QDialogButtonBox, QLineEdit, QFormLayout, QScrollArea,
+    QCheckBox, QComboBox, QPlainTextEdit, QTreeWidget, QTreeWidgetItem,
+    QAbstractItemView, QHeaderView, QMenu
 )
-from PyQt6.QtCore import Qt, QTimer, pyqtSignal, QObject
-from PyQt6.QtGui import QAction, QMouseEvent
+from PyQt6.QtCore import Qt, QTimer, pyqtSignal, QObject, QUrl
+from PyQt6.QtGui import QAction, QMouseEvent, QDesktopServices, QColor, QBrush
 
 from .drop_area import DropArea
 from .conversion_panel import ConversionPanel
@@ -148,7 +152,9 @@ class DraggableTitleBar(QWidget):
 class ConversionSignals(QObject):
     """Signals for thread-safe UI updates."""
     progress_updated = pyqtSignal(float, str)
-    job_completed = pyqtSignal(str, bool, str)  # filename, success, message
+    job_started = pyqtSignal(object)   # payload dict
+    job_progress = pyqtSignal(object)  # payload dict
+    job_completed = pyqtSignal(object) # payload dict
     queue_completed = pyqtSignal()
 
 
@@ -177,6 +183,13 @@ class MainWindow(QMainWindow):
         # Conversion timing
         self._conversion_start_time = None
         self._failed_jobs = []
+        self._job_records = {}
+        self._job_items = {}
+        self._last_report = {}
+        self._active_job_ids = set()
+        self._current_run_job_ids = []
+        self._settings_locked = False
+        self._latest_update_result = None
         self._logger = get_logger(__name__)
         self._detector = ColorSpaceDetector()
         self.app_settings = self._load_settings()
@@ -187,6 +200,7 @@ class MainWindow(QMainWindow):
         
         # Initialize everything
         self._init_converters()
+        QTimer.singleShot(700, self._run_startup_checks)
     
     def _apply_modern_style(self):
         """Apply modern flat design stylesheet."""
@@ -326,13 +340,16 @@ class MainWindow(QMainWindow):
         # Signals for thread-safe updates
         self.signals = ConversionSignals()
         self.signals.progress_updated.connect(self._on_progress_updated)
+        self.signals.job_started.connect(self._on_job_started)
+        self.signals.job_progress.connect(self._on_job_progress)
         self.signals.job_completed.connect(self._on_job_completed)
         self.signals.queue_completed.connect(self._on_queue_completed)
         
         # Set up job queue callbacks
+        self.job_queue.on_job_started(self._emit_job_started)
         self.job_queue.on_job_progress(self._emit_progress)
-        self.job_queue.on_job_completed(lambda job: self._emit_job_complete(job, True))
-        self.job_queue.on_job_failed(lambda job: self._emit_job_complete(job, False))
+        self.job_queue.on_job_completed(self._emit_job_complete)
+        self.job_queue.on_job_failed(self._emit_job_complete)
         self.job_queue.on_queue_completed(lambda: self.signals.queue_completed.emit())
         
         self.setup_ui()
@@ -407,6 +424,107 @@ class MainWindow(QMainWindow):
         # Drop area
         self.drop_area = DropArea()
         left_layout.addWidget(self.drop_area)
+
+        # Job monitor panel
+        jobs_panel = QFrame()
+        jobs_panel.setStyleSheet("""
+            QFrame {
+                background: #1b1b1b;
+                border-radius: 10px;
+            }
+            QTreeWidget {
+                background: #191919;
+                border: 1px solid #2d2d2d;
+                border-radius: 8px;
+                color: #d7d7d7;
+                outline: none;
+                font-size: 12px;
+            }
+            QHeaderView::section {
+                background: #222;
+                color: #a7afba;
+                border: none;
+                border-bottom: 1px solid #2f2f2f;
+                padding: 6px 8px;
+                font-size: 11px;
+                font-weight: 600;
+            }
+            QTreeWidget::item {
+                height: 24px;
+            }
+            QTreeWidget::item:selected {
+                background: #2b3442;
+            }
+        """)
+        jobs_layout = QVBoxLayout(jobs_panel)
+        jobs_layout.setContentsMargins(12, 10, 12, 10)
+        jobs_layout.setSpacing(8)
+
+        jobs_header = QHBoxLayout()
+        jobs_header.setContentsMargins(0, 0, 0, 0)
+        jobs_header.setSpacing(8)
+
+        jobs_label = QLabel("Jobs")
+        jobs_label.setStyleSheet("color: #aeb6c2; font-size: 12px; font-weight: 600;")
+        jobs_header.addWidget(jobs_label)
+        jobs_header.addStretch()
+
+        self.jobs_summary_label = QLabel("Idle")
+        self.jobs_summary_label.setStyleSheet("color: #7e8794; font-size: 11px;")
+        jobs_header.addWidget(self.jobs_summary_label)
+        jobs_layout.addLayout(jobs_header)
+
+        self.jobs_tree = QTreeWidget()
+        self.jobs_tree.setColumnCount(3)
+        self.jobs_tree.setHeaderLabels(["File", "Status", "Progress"])
+        self.jobs_tree.setRootIsDecorated(False)
+        self.jobs_tree.setAlternatingRowColors(False)
+        self.jobs_tree.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.jobs_tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.jobs_tree.customContextMenuRequested.connect(self._show_job_context_menu)
+        self.jobs_tree.header().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        self.jobs_tree.header().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        self.jobs_tree.header().setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        jobs_layout.addWidget(self.jobs_tree, 1)
+
+        jobs_actions = QHBoxLayout()
+        jobs_actions.setContentsMargins(0, 0, 0, 0)
+        jobs_actions.setSpacing(8)
+
+        jobs_btn_style = """
+            QPushButton {
+                background: #242424;
+                border: 1px solid #343434;
+                border-radius: 7px;
+                color: #c0c7d2;
+                padding: 6px 10px;
+                font-size: 11px;
+            }
+            QPushButton:hover {
+                background: #2e2e2e;
+                color: #fff;
+            }
+        """
+
+        self.retry_failed_btn = QPushButton("Retry Failed")
+        self.retry_failed_btn.setStyleSheet(jobs_btn_style)
+        self.retry_failed_btn.clicked.connect(self.retry_failed_jobs)
+        jobs_actions.addWidget(self.retry_failed_btn)
+
+        self.clear_jobs_btn = QPushButton("Clear List")
+        self.clear_jobs_btn.setStyleSheet(jobs_btn_style)
+        self.clear_jobs_btn.clicked.connect(self.clear_job_list)
+        jobs_actions.addWidget(self.clear_jobs_btn)
+
+        self.export_report_btn = QPushButton("Export Report")
+        self.export_report_btn.setStyleSheet(jobs_btn_style)
+        self.export_report_btn.clicked.connect(self.export_last_report)
+        jobs_actions.addWidget(self.export_report_btn)
+
+        jobs_actions.addStretch()
+        jobs_layout.addLayout(jobs_actions)
+
+        left_layout.addWidget(jobs_panel, 0)
         
         # Right panel - Conversion options
         right_panel = QFrame()
@@ -547,33 +665,39 @@ class MainWindow(QMainWindow):
         # File menu
         file_menu = menubar.addMenu("File")
         
-        open_action = QAction("Open Files...", self)
-        open_action.setShortcut("Ctrl+O")
-        open_action.triggered.connect(self.open_files)
-        file_menu.addAction(open_action)
+        self.open_action = QAction("Open Files...", self)
+        self.open_action.setShortcut("Ctrl+O")
+        self.open_action.triggered.connect(self.open_files)
+        file_menu.addAction(self.open_action)
         
-        open_folder_action = QAction("Open Folder...", self)
-        open_folder_action.setShortcut("Ctrl+Shift+O")
-        open_folder_action.triggered.connect(self.open_folder)
-        file_menu.addAction(open_folder_action)
+        self.open_folder_action = QAction("Open Folder...", self)
+        self.open_folder_action.setShortcut("Ctrl+Shift+O")
+        self.open_folder_action.triggered.connect(self.open_folder)
+        file_menu.addAction(self.open_folder_action)
+
+        file_menu.addSeparator()
+
+        self.export_report_action = QAction("Export Last Report...", self)
+        self.export_report_action.triggered.connect(self.export_last_report)
+        file_menu.addAction(self.export_report_action)
         
         file_menu.addSeparator()
         
-        exit_action = QAction("Exit", self)
-        exit_action.setShortcut("Ctrl+Q")
-        exit_action.triggered.connect(self.close)
-        file_menu.addAction(exit_action)
+        self.exit_action = QAction("Exit", self)
+        self.exit_action.setShortcut("Ctrl+Q")
+        self.exit_action.triggered.connect(self.close)
+        file_menu.addAction(self.exit_action)
         
         # Edit menu
         edit_menu = menubar.addMenu("Edit")
         
-        clear_action = QAction("Clear All", self)
-        clear_action.triggered.connect(self.clear_files)
-        edit_menu.addAction(clear_action)
+        self.clear_action = QAction("Clear All", self)
+        self.clear_action.triggered.connect(self.clear_files)
+        edit_menu.addAction(self.clear_action)
 
-        settings_action = QAction("Settings...", self)
-        settings_action.triggered.connect(self.open_settings)
-        edit_menu.addAction(settings_action)
+        self.settings_action = QAction("Settings...", self)
+        self.settings_action.triggered.connect(self.open_settings)
+        edit_menu.addAction(self.settings_action)
         
         # Presets menu - will be populated by _refresh_presets_menu
         presets_menu = menubar.addMenu("Presets")
@@ -582,9 +706,21 @@ class MainWindow(QMainWindow):
         # Help menu
         help_menu = menubar.addMenu("Help")
         
-        about_action = QAction("About", self)
-        about_action.triggered.connect(self.show_about)
-        help_menu.addAction(about_action)
+        self.diagnostics_action = QAction("Diagnostics...", self)
+        self.diagnostics_action.triggered.connect(self.open_diagnostics)
+        help_menu.addAction(self.diagnostics_action)
+
+        self.check_updates_action = QAction("Check for Updates...", self)
+        self.check_updates_action.triggered.connect(self.check_for_updates_manual)
+        help_menu.addAction(self.check_updates_action)
+
+        help_menu.addSeparator()
+
+        self.about_action = QAction("About", self)
+        self.about_action.triggered.connect(self.show_about)
+        help_menu.addAction(self.about_action)
+
+        self._apply_diagnostics_visibility()
     
     def setup_statusbar(self):
         """Set up the status bar."""
@@ -628,11 +764,20 @@ class MainWindow(QMainWindow):
     def stop_conversion(self):
         """Stop the conversion process."""
         self.job_queue.stop()
-        self.stop_btn.setEnabled(False)
-        self.convert_btn.setEnabled(True)
-        self.convert_btn.setText("Convert")
-        self.progress_bar.setVisible(False)
-        self.statusbar.showMessage("Conversion stopped by user")
+        for job_id in list(self._active_job_ids):
+            record = self._job_records.get(job_id)
+            if not record:
+                continue
+            if record.get("status") in {"pending", "running"}:
+                record["status"] = "cancelled"
+                record["message"] = "Cancelled by user"
+                record["error"] = "Cancelled by user"
+                self._update_job_row(job_id)
+        self._active_job_ids.clear()
+        if self._current_run_job_ids:
+            self._last_report = self._build_last_report(self._current_run_job_ids)
+        self._set_profile_locked(False)
+        self._set_conversion_idle("Conversion stopped by user")
 
     def _set_conversion_idle(self, message: str):
         """Return conversion UI controls to idle state with a status message."""
@@ -642,6 +787,7 @@ class MainWindow(QMainWindow):
         self.progress_bar.setVisible(False)
         self.done_label.setVisible(False)
         self.statusbar.showMessage(message)
+        self._refresh_jobs_summary()
 
     def _group_image_sequences(self, files: list) -> list:
         """Group input image files into sequence batches."""
@@ -826,30 +972,209 @@ class MainWindow(QMainWindow):
         self.video_panel.sequence_end_frame_spin.blockSignals(True)
         self.video_panel.sequence_end_frame_spin.setValue(end_frame)
         self.video_panel.sequence_end_frame_spin.blockSignals(False)
-    
+
+    @staticmethod
+    def _detect_sequence_gaps(sequence_files: list[str]) -> list[int]:
+        """Detect missing frame numbers for a numbered sequence list."""
+        frame_numbers = []
+        for file_path in sequence_files:
+            match = re.search(r"(\d+)$", Path(file_path).stem)
+            if match:
+                frame_numbers.append(int(match.group(1)))
+
+        if len(frame_numbers) < 2:
+            return []
+
+        frame_numbers = sorted(set(frame_numbers))
+        missing = []
+        for idx in range(len(frame_numbers) - 1):
+            current_num = frame_numbers[idx]
+            next_num = frame_numbers[idx + 1]
+            if next_num > current_num + 1:
+                missing.extend(range(current_num + 1, next_num))
+        return missing
+
+    def _run_preflight(
+        self,
+        files: list[str],
+        job_type: JobType,
+        settings: dict,
+        sequence_groups: list[dict] | None = None,
+    ) -> tuple[list[str], list[str]]:
+        """Validate conversion setup before queue start."""
+        errors: list[str] = []
+        warnings: list[str] = []
+
+        output_path = settings.get("output_path", "").strip()
+        if output_path:
+            try:
+                Path(output_path).mkdir(parents=True, exist_ok=True)
+            except Exception as exc:
+                errors.append(f"Output folder is not writable: {exc}")
+
+        ffmpeg_candidate = settings.get("ffmpeg_path") or self.video_converter.ffmpeg_path or "ffmpeg"
+        needs_ffmpeg = (
+            job_type == JobType.VIDEO
+            or settings.get("image_output_mode") == "Video (Sequence -> MP4)"
+        )
+        if needs_ffmpeg:
+            try:
+                check = subprocess.run(
+                    [ffmpeg_candidate, "-version"],
+                    capture_output=True,
+                    text=True,
+                    timeout=4,
+                )
+                if check.returncode != 0:
+                    errors.append("FFmpeg is not available or executable.")
+            except Exception:
+                errors.append("FFmpeg is not available or executable.")
+
+        if job_type == JobType.VIDEO:
+            if settings.get("output_mode") == "Image Sequence":
+                if settings.get("sequence_range_mode") == "Time Range (seconds)":
+                    if float(settings.get("sequence_end_time", 0)) <= float(settings.get("sequence_start_time", 0)):
+                        errors.append("Sequence time range is invalid (End Time must be greater than Start Time).")
+        else:
+            if settings.get("image_output_mode") != "Video (Sequence -> MP4)":
+                if not self.image_converter._ensure_oiio(settings):
+                    errors.append("OpenImageIO is required for image conversion but is not available.")
+                ocio_err = self.image_converter._ensure_ocio_config(settings)
+                if ocio_err:
+                    warnings.append(ocio_err)
+
+        if sequence_groups:
+            gap_policy = settings.get("sequence_gap_policy", "Continue")
+            total_missing = 0
+            for group in sequence_groups:
+                missing = self._detect_sequence_gaps(group.get("files", []))
+                total_missing += len(missing)
+                if missing and gap_policy == "Fail":
+                    name = group.get("name", "sequence")
+                    errors.append(f"Sequence '{name}' has missing frames ({len(missing)} missing) and gap policy is Fail.")
+            if total_missing > 0 and gap_policy != "Fail":
+                warnings.append(
+                    f"Detected {total_missing} missing frame(s) across selected sequences. "
+                    f"Gap policy: {gap_policy}."
+                )
+
+        collision_policy = settings.get("collision_policy", "Increment Filename")
+        if collision_policy not in {"Overwrite", "Skip Existing", "Increment Filename"}:
+            errors.append(f"Unsupported collision policy: {collision_policy}")
+
+        metadata_policy = settings.get("metadata_policy", "Preserve")
+        if metadata_policy not in {"Preserve", "Strip"}:
+            errors.append(f"Unsupported metadata policy: {metadata_policy}")
+
+        if not files:
+            errors.append("No input files selected.")
+
+        return errors, warnings
+
+    def _set_profile_locked(self, locked: bool):
+        """Lock profile-changing controls during queue processing."""
+        if self._settings_locked == locked:
+            return
+        self._settings_locked = locked
+
+        self.tab_widget.setEnabled(not locked)
+        self.save_preset_btn.setEnabled(not locked)
+        self.drop_area.setEnabled(not locked)
+
+        for action_name in (
+            "open_action",
+            "open_folder_action",
+            "clear_action",
+            "settings_action",
+            "export_report_action",
+        ):
+            action = getattr(self, action_name, None)
+            if action:
+                action.setEnabled(not locked)
+
+    def _refresh_jobs_summary(self):
+        """Update the short summary line for the jobs panel."""
+        if not self._job_records:
+            self.jobs_summary_label.setText("Idle")
+            return
+
+        totals = {"pending": 0, "running": 0, "completed": 0, "failed": 0, "cancelled": 0, "skipped": 0}
+        for record in self._job_records.values():
+            status = record.get("status", "pending")
+            totals[status] = totals.get(status, 0) + 1
+
+        self.jobs_summary_label.setText(
+            f"P:{totals.get('pending', 0)} R:{totals.get('running', 0)} "
+            f"C:{totals.get('completed', 0)} F:{totals.get('failed', 0)} "
+            f"S:{totals.get('skipped', 0)} X:{totals.get('cancelled', 0)}"
+        )
+
+    def _add_job_row(self, job_id: str, input_path: str):
+        """Create a jobs-tree row for a queued job."""
+        filename = Path(input_path).name
+        item = QTreeWidgetItem([filename, "Pending", "0%"])
+        item.setData(0, Qt.ItemDataRole.UserRole, job_id)
+        item.setToolTip(0, input_path)
+        self.jobs_tree.addTopLevelItem(item)
+        self._job_items[job_id] = item
+
+    def _update_job_row(self, job_id: str):
+        """Sync a jobs-tree row from record data."""
+        item = self._job_items.get(job_id)
+        record = self._job_records.get(job_id)
+        if not item or not record:
+            return
+
+        status = record.get("status", "pending")
+        progress = float(record.get("progress", 0.0))
+        status_text = status.title()
+        if status == "running":
+            status_text = "Running"
+        elif status == "completed":
+            status_text = "Completed"
+        elif status == "failed":
+            status_text = "Failed"
+        elif status == "cancelled":
+            status_text = "Cancelled"
+        elif status == "skipped":
+            status_text = "Skipped"
+        else:
+            status_text = "Pending"
+
+        item.setText(1, status_text)
+        item.setText(2, f"{int(max(0.0, min(100.0, progress)))}%")
+
+        status_colors = {
+            "pending": "#8b8f99",
+            "running": "#60a5fa",
+            "completed": "#4ade80",
+            "failed": "#fb7185",
+            "cancelled": "#f59e0b",
+            "skipped": "#a3e635",
+        }
+        color = status_colors.get(status, "#8b8f99")
+        for col in range(3):
+            item.setForeground(col, QBrush(QColor("#e6e6e6")))
+        item.setForeground(1, QBrush(QColor(color)))
+        if record.get("message"):
+            item.setToolTip(1, record["message"])
+            item.setToolTip(2, record["message"])
+
     def start_conversion(self):
         """Start the conversion process."""
         files = self.drop_area.get_files()
         if not files:
             self.statusbar.showMessage("No files to convert")
             return
-        
-        self._conversion_start_time = time.time()
-        self._failed_jobs = []
-        self._logger.info("Starting conversion of %s file(s)", len(files))
-        self.done_label.setVisible(False)
-        self.progress_bar.setVisible(True)
-        self.progress_bar.setValue(0)
-        self.convert_btn.setEnabled(False)
-        self.convert_btn.setText("Converting...")
-        self.stop_btn.setEnabled(True)
-        self.statusbar.showMessage("Converting...")
-        
-        # Get settings from active tab
+
         current_tab = self.tab_widget.currentIndex()
         tool_paths = self.app_settings.get("tool_paths", {})
+        conversion_policy = self.app_settings.get("conversion", {})
+        strict_preflight = bool(conversion_policy.get("strict_preflight", True))
+
         if current_tab == 0:
             settings = self.video_panel.get_settings()
+            settings["ffmpeg_path"] = tool_paths.get("ffmpeg_path") or self.video_converter.ffmpeg_path
             job_type = JobType.VIDEO
         else:
             settings = self.image_panel.get_settings()
@@ -862,9 +1187,12 @@ class MainWindow(QMainWindow):
                 settings["ocio_config_path"] = tool_paths.get("ocio_config_path", "")
             settings["ffmpeg_path"] = tool_paths.get("ffmpeg_path") or self.video_converter.ffmpeg_path
             job_type = JobType.IMAGE
-        
-        # Clear previous jobs and add new ones
-        self.job_queue.clear_all()
+
+        settings["collision_policy"] = conversion_policy.get("collision_policy", "Increment Filename")
+        settings["sequence_gap_policy"] = conversion_policy.get("sequence_gap_policy", "Continue")
+        settings["metadata_policy"] = conversion_policy.get("metadata_policy", "Preserve")
+
+        sequence_groups = None
         if (
             current_tab == 1
             and settings.get("image_output_mode") == "Video (Sequence -> MP4)"
@@ -874,56 +1202,259 @@ class MainWindow(QMainWindow):
                 self._set_conversion_idle("No image sequences found in selection")
                 return
 
+        preflight_errors, preflight_warnings = self._run_preflight(
+            files=files,
+            job_type=job_type,
+            settings=settings,
+            sequence_groups=sequence_groups,
+        )
+        if preflight_errors:
+            QMessageBox.critical(
+                self,
+                "Preflight Failed",
+                "Cannot start conversion:\n\n" + "\n".join(f"• {msg}" for msg in preflight_errors),
+            )
+            self.statusbar.showMessage("Preflight failed")
+            return
+
+        if preflight_warnings and strict_preflight:
+            reply = QMessageBox.question(
+                self,
+                "Preflight Warnings",
+                "Preflight found warnings:\n\n"
+                + "\n".join(f"• {msg}" for msg in preflight_warnings)
+                + "\n\nContinue anyway?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                self.statusbar.showMessage("Conversion cancelled after preflight")
+                return
+
+        self._conversion_start_time = time.time()
+        self._failed_jobs = []
+        self._current_run_job_ids = []
+        self._active_job_ids.clear()
+        self._logger.info("Starting conversion of %s file(s)", len(files))
+        self.done_label.setVisible(False)
+        self.progress_bar.setVisible(True)
+        self.progress_bar.setValue(0)
+        self.convert_btn.setEnabled(False)
+        self.convert_btn.setText("Converting...")
+        self.stop_btn.setEnabled(True)
+        self.statusbar.showMessage("Converting...")
+        self._set_profile_locked(True)
+
+        # Clear pending queue jobs before adding this run
+        self.job_queue.clear_all()
+
+        if sequence_groups is not None:
             for group in sequence_groups:
                 group_settings = settings.copy()
                 group_settings["sequence_files"] = group["files"]
                 group_settings["sequence_name"] = group["name"]
-                self.job_queue.add_job(group["files"][0], job_type, group_settings)
+                job_id = self.job_queue.add_job(group["files"][0], job_type, group_settings)
+                self._current_run_job_ids.append(job_id)
+                self._active_job_ids.add(job_id)
+                self._job_records[job_id] = {
+                    "id": job_id,
+                    "input_path": group["files"][0],
+                    "input_name": Path(group["files"][0]).name,
+                    "status": "pending",
+                    "progress": 0.0,
+                    "message": "",
+                    "output_path": None,
+                    "error": None,
+                    "job_type": job_type.value,
+                    "settings": group_settings.copy(),
+                    "started_at": None,
+                    "finished_at": None,
+                    "sequence_name": group["name"],
+                }
+                self._add_job_row(job_id, group["files"][0])
 
             target_count = len(sequence_groups)
             target_label = "sequence(s)"
         else:
-            self.job_queue.add_jobs(files, job_type, settings)
+            for file_path in files:
+                job_id = self.job_queue.add_job(file_path, job_type, settings)
+                self._current_run_job_ids.append(job_id)
+                self._active_job_ids.add(job_id)
+                self._job_records[job_id] = {
+                    "id": job_id,
+                    "input_path": file_path,
+                    "input_name": Path(file_path).name,
+                    "status": "pending",
+                    "progress": 0.0,
+                    "message": "",
+                    "output_path": None,
+                    "error": None,
+                    "job_type": job_type.value,
+                    "settings": settings.copy(),
+                    "started_at": None,
+                    "finished_at": None,
+                }
+                self._add_job_row(job_id, file_path)
+
             target_count = len(files)
             target_label = "file(s)"
-        
-        # Start processing
+
+        self._refresh_jobs_summary()
         self.job_queue.start()
         self.statusbar.showMessage(f"Converting {target_count} {target_label}...")
-    
+
+    def _emit_job_started(self, job):
+        """Emit job-start signal (called from worker thread)."""
+        payload = {
+            "id": job.id,
+            "filename": Path(job.input_path).name,
+            "input_path": job.input_path,
+            "progress": float(job.progress),
+            "message": job.status_message,
+            "started_at": job.start_time,
+        }
+        self.signals.job_started.emit(payload)
+
     def _emit_progress(self, job):
-        """Emit progress signal (called from worker thread)."""
+        """Emit progress signals (called from worker thread)."""
         overall = self.job_queue.get_overall_progress()
         self.signals.progress_updated.emit(overall, job.status_message)
-    
-    def _emit_job_complete(self, job, success):
-        """Emit job complete signal (called from worker thread)."""
-        import os
-        filename = os.path.basename(job.input_path)
-        message = job.status_message if success else (job.error or "Unknown error")
-        self.signals.job_completed.emit(filename, success, message)
-    
+        payload = {
+            "id": job.id,
+            "filename": Path(job.input_path).name,
+            "progress": float(job.progress),
+            "message": job.status_message,
+        }
+        self.signals.job_progress.emit(payload)
+
+    def _emit_job_complete(self, job):
+        """Emit job-complete signal (called from worker thread)."""
+        payload = {
+            "id": job.id,
+            "filename": Path(job.input_path).name,
+            "input_path": job.input_path,
+            "success": job.status in {JobStatus.COMPLETED, JobStatus.SKIPPED},
+            "status": job.status.value,
+            "message": job.status_message,
+            "error": job.error or "",
+            "output_path": job.output_path,
+            "progress": float(job.progress),
+            "started_at": job.start_time,
+            "finished_at": job.end_time,
+        }
+        self.signals.job_completed.emit(payload)
+
     def _on_progress_updated(self, progress, message):
-        """Handle progress update (main thread)."""
+        """Handle global progress update (main thread)."""
         self.progress_bar.setValue(int(progress))
         self.statusbar.showMessage(message)
-    
-    def _on_job_completed(self, filename, success, message):
+
+    def _on_job_started(self, payload: dict):
+        """Handle job-start event (main thread)."""
+        job_id = payload.get("id")
+        record = self._job_records.get(job_id)
+        if not record:
+            return
+        record["status"] = "running"
+        record["progress"] = max(record.get("progress", 0.0), float(payload.get("progress", 0.0)))
+        record["message"] = payload.get("message") or "Running"
+        record["started_at"] = payload.get("started_at") or time.time()
+        self._update_job_row(job_id)
+        self._refresh_jobs_summary()
+
+    def _on_job_progress(self, payload: dict):
+        """Handle job-progress event (main thread)."""
+        job_id = payload.get("id")
+        record = self._job_records.get(job_id)
+        if not record:
+            return
+        record["progress"] = float(payload.get("progress", record.get("progress", 0.0)))
+        record["message"] = payload.get("message") or record.get("message", "")
+        if record.get("status") == "pending":
+            record["status"] = "running"
+        self._update_job_row(job_id)
+
+    def _on_job_completed(self, payload: dict):
         """Handle job completion (main thread)."""
-        if success:
+        job_id = payload.get("id")
+        filename = payload.get("filename", "Unknown")
+        status = payload.get("status", "completed")
+        message = payload.get("message") or ""
+        error_text = payload.get("error") or ""
+        output_path = payload.get("output_path")
+
+        record = self._job_records.get(job_id)
+        if record:
+            record["status"] = status
+            record["progress"] = 100.0 if status in {"completed", "skipped"} else float(payload.get("progress", 0.0))
+            record["message"] = message
+            record["error"] = error_text or None
+            record["output_path"] = output_path
+            record["finished_at"] = payload.get("finished_at") or time.time()
+            self._update_job_row(job_id)
+
+        if status == "completed":
             self.statusbar.showMessage(f"✓ Completed: {filename}")
+        elif status == "skipped":
+            self.statusbar.showMessage(f"↷ Skipped: {filename} (already exists)")
+        elif status == "cancelled":
+            self.statusbar.showMessage(f"⚑ Cancelled: {filename}")
         else:
-            self._failed_jobs.append((filename, message))
-            self.statusbar.showMessage(f"✗ Failed: {filename} - {message}")
-    
+            self._failed_jobs.append((filename, error_text or message or "Unknown error"))
+            self.statusbar.showMessage(f"✗ Failed: {filename} - {error_text or message}")
+
+        self._active_job_ids.discard(job_id)
+        self._refresh_jobs_summary()
+
+    def _build_last_report(self, run_job_ids: list[str]) -> dict:
+        """Build report payload for the latest conversion run."""
+        finished_at = time.time()
+        started_at = self._conversion_start_time or finished_at
+
+        jobs_data = []
+        for job_id in run_job_ids:
+            record = self._job_records.get(job_id)
+            if not record:
+                continue
+            jobs_data.append(
+                {
+                    "job_id": record.get("id"),
+                    "input_path": record.get("input_path"),
+                    "status": record.get("status"),
+                    "output_path": record.get("output_path"),
+                    "error": record.get("error"),
+                    "message": record.get("message"),
+                    "progress": round(float(record.get("progress", 0.0)), 2),
+                    "started_at": record.get("started_at"),
+                    "finished_at": record.get("finished_at"),
+                }
+            )
+
+        summary = {
+            "total": len(jobs_data),
+            "completed": sum(1 for j in jobs_data if j["status"] == "completed"),
+            "failed": sum(1 for j in jobs_data if j["status"] == "failed"),
+            "cancelled": sum(1 for j in jobs_data if j["status"] == "cancelled"),
+            "skipped": sum(1 for j in jobs_data if j["status"] == "skipped"),
+        }
+
+        return {
+            "app_version": QApplication.applicationVersion(),
+            "started_at": started_at,
+            "finished_at": finished_at,
+            "elapsed_seconds": max(0.0, finished_at - started_at),
+            "summary": summary,
+            "jobs": jobs_data,
+        }
+
     def _on_queue_completed(self):
         """Handle queue completion (main thread)."""
         self.progress_bar.setValue(100)
         self.convert_btn.setEnabled(True)
         self.convert_btn.setText("Convert")
         self.stop_btn.setEnabled(False)
+        self._set_profile_locked(False)
         
-        # Calculate elapsed time
         if self._conversion_start_time:
             elapsed = time.time() - self._conversion_start_time
             elapsed_str = self._format_elapsed_time(elapsed)
@@ -937,8 +1468,11 @@ class MainWindow(QMainWindow):
             stats.failed_jobs,
         )
         self.statusbar.showMessage(
-            f"Done! {stats.completed_jobs} completed, {stats.failed_jobs} failed"
+            f"Done! {stats.completed_jobs} completed, {stats.skipped_jobs} skipped, "
+            f"{stats.failed_jobs} failed, {stats.cancelled_jobs} cancelled"
         )
+        self._refresh_jobs_summary()
+        self._last_report = self._build_last_report(self._current_run_job_ids)
 
         if self._failed_jobs:
             log_path = get_log_path()
@@ -977,6 +1511,17 @@ class MainWindow(QMainWindow):
                 "ocio_config_path": "",
                 "oiio_python_path": "",
             },
+            "conversion": {
+                "collision_policy": "Increment Filename",
+                "sequence_gap_policy": "Continue",
+                "metadata_policy": "Preserve",
+                "strict_preflight": True,
+            },
+            "diagnostics": {
+                "show_diagnostics_menu": True,
+                "check_updates_on_startup": False,
+                "update_feed_url": "",
+            },
         }
         try:
             if self.SETTINGS_FILE.exists():
@@ -990,6 +1535,14 @@ class MainWindow(QMainWindow):
                 defaults["tool_paths"] = {
                     **defaults["tool_paths"],
                     **data.get("tool_paths", {}),
+                }
+                defaults["conversion"] = {
+                    **defaults["conversion"],
+                    **data.get("conversion", {}),
+                }
+                defaults["diagnostics"] = {
+                    **defaults["diagnostics"],
+                    **data.get("diagnostics", {}),
                 }
         except Exception as e:
             self._logger.error("Failed to load settings: %s", e)
@@ -1044,15 +1597,20 @@ class MainWindow(QMainWindow):
         dialog = SettingsDialog(
             color_settings=self.app_settings.get("color_detection", {}),
             tool_paths=self.app_settings.get("tool_paths", {}),
+            conversion_settings=self.app_settings.get("conversion", {}),
+            diagnostics_settings=self.app_settings.get("diagnostics", {}),
             parent=self,
         )
         if dialog.exec() == QDialog.DialogCode.Accepted:
             updated = dialog.get_settings()
             self.app_settings["color_detection"] = updated.get("color_detection", {})
             self.app_settings["tool_paths"] = updated.get("tool_paths", {})
+            self.app_settings["conversion"] = updated.get("conversion", {})
+            self.app_settings["diagnostics"] = updated.get("diagnostics", {})
             self._apply_tool_paths_from_settings()
             self._save_settings()
             self.drop_area.refresh_colorspace_indicators()
+            self._apply_diagnostics_visibility()
             self.statusbar.showMessage("Settings saved")
     
     def show_about(self):
@@ -1139,6 +1697,14 @@ class MainWindow(QMainWindow):
             panel.codec_combo.setCurrentText(settings["codec"])
         if "audio_codec" in settings:
             panel.audio_codec_combo.setCurrentText(settings["audio_codec"])
+        if "audio_bitrate_kbps" in settings and hasattr(panel, "audio_bitrate_combo"):
+            panel.audio_bitrate_combo.setCurrentText(str(settings["audio_bitrate_kbps"]))
+        if "audio_sample_rate" in settings and hasattr(panel, "audio_sample_rate_combo"):
+            panel.audio_sample_rate_combo.setCurrentText(str(settings["audio_sample_rate"]))
+        if "audio_channels" in settings and hasattr(panel, "audio_channels_combo"):
+            panel.audio_channels_combo.setCurrentText(str(settings["audio_channels"]))
+        if "audio_loudnorm" in settings and hasattr(panel, "audio_loudnorm_check"):
+            panel.audio_loudnorm_check.setChecked(bool(settings["audio_loudnorm"]))
         if "quality_mode" in settings:
             panel.quality_mode_combo.setCurrentText(settings["quality_mode"])
         if "crf" in settings:
@@ -1278,6 +1844,441 @@ class MainWindow(QMainWindow):
             except Exception:
                 pass
 
+    def _selected_job_id(self) -> str | None:
+        """Return selected job id from the jobs tree."""
+        item = self.jobs_tree.currentItem()
+        if not item:
+            return None
+        return item.data(0, Qt.ItemDataRole.UserRole)
+
+    def _show_job_context_menu(self, pos):
+        """Open context menu for job-row actions."""
+        item = self.jobs_tree.itemAt(pos)
+        if not item:
+            return
+        job_id = item.data(0, Qt.ItemDataRole.UserRole)
+        record = self._job_records.get(job_id, {})
+
+        menu = QMenu(self.jobs_tree)
+        retry_action = menu.addAction("Retry Job")
+        cancel_action = menu.addAction("Cancel Job")
+        open_output_action = menu.addAction("Open Output Folder")
+        copy_error_action = menu.addAction("Copy Error")
+
+        status = record.get("status", "pending")
+        retry_action.setEnabled(status in {"failed", "cancelled"})
+        cancel_action.setEnabled(status in {"pending", "running"})
+        open_output_action.setEnabled(bool(record.get("output_path")))
+        copy_error_action.setEnabled(bool(record.get("error")))
+
+        selected = menu.exec(self.jobs_tree.mapToGlobal(pos))
+        if not selected:
+            return
+
+        if selected == retry_action:
+            self._retry_job(job_id)
+        elif selected == cancel_action:
+            self._cancel_job(job_id)
+        elif selected == open_output_action:
+            self._open_job_output_folder(job_id)
+        elif selected == copy_error_action:
+            self._copy_job_error(job_id)
+
+    def _retry_job(self, job_id: str):
+        """Retry a single failed/cancelled job."""
+        if self.job_queue.is_running():
+            QMessageBox.information(self, "Queue Running", "Retry is available after the current queue completes.")
+            return
+
+        record = self._job_records.get(job_id)
+        if not record:
+            return
+        if record.get("status") not in {"failed", "cancelled"}:
+            return
+
+        self.job_queue.clear_all()
+        settings = (record.get("settings") or {}).copy()
+        job_type = JobType(record.get("job_type", JobType.VIDEO.value))
+        new_job_id = self.job_queue.add_job(record.get("input_path", ""), job_type, settings)
+
+        self._current_run_job_ids = [new_job_id]
+        self._active_job_ids = {new_job_id}
+        self._conversion_start_time = time.time()
+        self._failed_jobs = []
+
+        self._job_records[new_job_id] = {
+            **record,
+            "id": new_job_id,
+            "status": "pending",
+            "progress": 0.0,
+            "message": "",
+            "output_path": None,
+            "error": None,
+            "started_at": None,
+            "finished_at": None,
+        }
+        self._add_job_row(new_job_id, record.get("input_path", ""))
+        self._update_job_row(new_job_id)
+        self._refresh_jobs_summary()
+
+        self.done_label.setVisible(False)
+        self.progress_bar.setVisible(True)
+        self.progress_bar.setValue(0)
+        self.convert_btn.setEnabled(False)
+        self.convert_btn.setText("Converting...")
+        self.stop_btn.setEnabled(True)
+        self.statusbar.showMessage("Retrying job...")
+        self._set_profile_locked(True)
+        self.job_queue.start()
+
+    def retry_failed_jobs(self):
+        """Retry all failed/cancelled jobs from the job list."""
+        if self.job_queue.is_running():
+            QMessageBox.information(self, "Queue Running", "Wait for the current queue to finish first.")
+            return
+
+        failed_records = [
+            record for record in self._job_records.values()
+            if record.get("status") in {"failed", "cancelled"}
+        ]
+        if not failed_records:
+            self.statusbar.showMessage("No failed jobs to retry")
+            return
+
+        self.job_queue.clear_all()
+        self._current_run_job_ids = []
+        self._active_job_ids.clear()
+        self._failed_jobs = []
+        self._conversion_start_time = time.time()
+
+        for record in failed_records:
+            settings = (record.get("settings") or {}).copy()
+            job_type = JobType(record.get("job_type", JobType.VIDEO.value))
+            job_id = self.job_queue.add_job(record.get("input_path", ""), job_type, settings)
+            self._current_run_job_ids.append(job_id)
+            self._active_job_ids.add(job_id)
+            self._job_records[job_id] = {
+                **record,
+                "id": job_id,
+                "status": "pending",
+                "progress": 0.0,
+                "message": "",
+                "output_path": None,
+                "error": None,
+                "started_at": None,
+                "finished_at": None,
+            }
+            self._add_job_row(job_id, record.get("input_path", ""))
+            self._update_job_row(job_id)
+
+        self._refresh_jobs_summary()
+        self.done_label.setVisible(False)
+        self.progress_bar.setVisible(True)
+        self.progress_bar.setValue(0)
+        self.convert_btn.setEnabled(False)
+        self.convert_btn.setText("Converting...")
+        self.stop_btn.setEnabled(True)
+        self.statusbar.showMessage(f"Retrying {len(failed_records)} job(s)...")
+        self._set_profile_locked(True)
+        self.job_queue.start()
+
+    def _cancel_job(self, job_id: str):
+        """Cancel a pending/running job."""
+        if not job_id:
+            return
+        if self.job_queue.cancel_job(job_id):
+            record = self._job_records.get(job_id)
+            if record:
+                record["status"] = "cancelled"
+                record["message"] = "Cancelled by user"
+                record["error"] = "Cancelled by user"
+                self._update_job_row(job_id)
+            self._refresh_jobs_summary()
+            self.statusbar.showMessage("Job cancelled")
+
+    def _open_job_output_folder(self, job_id: str):
+        """Open folder containing output for a completed job."""
+        record = self._job_records.get(job_id)
+        if not record:
+            return
+        output_path = record.get("output_path")
+        if not output_path:
+            return
+        output = Path(output_path)
+        folder = output.parent if output.suffix else output
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder)))
+
+    def _copy_job_error(self, job_id: str):
+        """Copy a job's error message to clipboard."""
+        record = self._job_records.get(job_id)
+        if not record:
+            return
+        error_text = record.get("error") or record.get("message") or ""
+        if not error_text:
+            return
+        QApplication.clipboard().setText(error_text)
+        self.statusbar.showMessage("Copied error details")
+
+    def clear_job_list(self):
+        """Clear the jobs panel history."""
+        if self.job_queue.is_running():
+            QMessageBox.information(self, "Queue Running", "Stop conversion before clearing job history.")
+            return
+        self._job_records.clear()
+        self._job_items.clear()
+        self._current_run_job_ids = []
+        self._active_job_ids.clear()
+        self._last_report = {}
+        self.jobs_tree.clear()
+        self._refresh_jobs_summary()
+        self.statusbar.showMessage("Cleared job history")
+
+    def export_last_report(self):
+        """Export the last conversion report in JSON or CSV format."""
+        report = self._last_report or self._build_last_report(self._current_run_job_ids)
+        if not report or not report.get("jobs"):
+            QMessageBox.information(self, "No Report", "No conversion report is available yet.")
+            return
+
+        timestamp = time.strftime("%Y%m%d-%H%M%S")
+        default_name = f"conversion-report-{timestamp}.json"
+        file_path, selected_filter = QFileDialog.getSaveFileName(
+            self,
+            "Export Conversion Report",
+            str(Path.home() / default_name),
+            "JSON (*.json);;CSV (*.csv)",
+        )
+        if not file_path:
+            return
+
+        export_csv = file_path.lower().endswith(".csv") or "CSV" in selected_filter
+        if export_csv and not file_path.lower().endswith(".csv"):
+            file_path = f"{file_path}.csv"
+        if not export_csv and not file_path.lower().endswith(".json"):
+            file_path = f"{file_path}.json"
+
+        try:
+            if export_csv:
+                with open(file_path, "w", newline="") as f:
+                    writer = csv.DictWriter(
+                        f,
+                        fieldnames=[
+                            "job_id",
+                            "input_path",
+                            "status",
+                            "output_path",
+                            "error",
+                            "message",
+                            "progress",
+                            "started_at",
+                            "finished_at",
+                        ],
+                    )
+                    writer.writeheader()
+                    for row in report.get("jobs", []):
+                        writer.writerow(row)
+            else:
+                with open(file_path, "w") as f:
+                    json.dump(report, f, indent=2)
+            self.statusbar.showMessage(f"Report exported: {file_path}")
+        except Exception as exc:
+            QMessageBox.critical(self, "Export Failed", f"Could not export report:\n{exc}")
+
+    def _apply_diagnostics_visibility(self):
+        """Apply diagnostics-related visibility/toggle settings."""
+        diagnostics = self.app_settings.get("diagnostics", {})
+        show_menu = bool(diagnostics.get("show_diagnostics_menu", True))
+        if hasattr(self, "diagnostics_action"):
+            self.diagnostics_action.setVisible(show_menu)
+        if hasattr(self, "check_updates_action"):
+            self.check_updates_action.setVisible(show_menu)
+
+    def _run_startup_checks(self):
+        """Run startup checks after window initialization."""
+        self._apply_diagnostics_visibility()
+        diagnostics = self.app_settings.get("diagnostics", {})
+        if diagnostics.get("check_updates_on_startup"):
+            self._check_for_updates(silent=True)
+
+    @staticmethod
+    def _version_tuple(version_text: str) -> tuple:
+        """Convert version text to tuple for comparison."""
+        cleaned = (version_text or "").strip().lstrip("vV")
+        parts = []
+        for token in cleaned.split("."):
+            number = "".join(ch for ch in token if ch.isdigit())
+            parts.append(int(number) if number else 0)
+        while len(parts) < 3:
+            parts.append(0)
+        return tuple(parts[:3])
+
+    def _fetch_update_info(self) -> dict:
+        """Fetch update metadata from configured URL."""
+        diagnostics = self.app_settings.get("diagnostics", {})
+        feed_url = diagnostics.get("update_feed_url", "").strip()
+        if not feed_url:
+            return {"ok": False, "error": "Update feed URL is not configured in Settings."}
+
+        try:
+            request = urllib.request.Request(feed_url, headers={"User-Agent": "Multi-Converter/0.1"})
+            with urllib.request.urlopen(request, timeout=8) as response:
+                payload = json.loads(response.read().decode("utf-8"))
+            latest_version = str(payload.get("version", "")).strip()
+            if not latest_version:
+                return {"ok": False, "error": "Update feed did not include a 'version' field."}
+
+            current_version = QApplication.applicationVersion() or "0.0.0"
+            update_available = self._version_tuple(latest_version) > self._version_tuple(current_version)
+            return {
+                "ok": True,
+                "current_version": current_version,
+                "latest_version": latest_version,
+                "download_url": payload.get("url", ""),
+                "notes": payload.get("notes", ""),
+                "update_available": update_available,
+            }
+        except urllib.error.URLError as exc:
+            return {"ok": False, "error": f"Network error: {exc}"}
+        except Exception as exc:
+            return {"ok": False, "error": f"Update check failed: {exc}"}
+
+    def _check_for_updates(self, silent: bool = False):
+        """Check feed for newer app version."""
+        info = self._fetch_update_info()
+        self._latest_update_result = info
+
+        if not info.get("ok"):
+            if not silent:
+                QMessageBox.warning(self, "Update Check", info.get("error", "Unable to check for updates."))
+            return
+
+        if info.get("update_available"):
+            latest = info.get("latest_version")
+            current = info.get("current_version")
+            url = info.get("download_url", "")
+            notes = info.get("notes", "")
+            message = f"Current version: {current}\nLatest version: {latest}\n"
+            if notes:
+                message += f"\nNotes:\n{notes}\n"
+            if url:
+                message += f"\nDownload:\n{url}"
+            QMessageBox.information(self, "Update Available", message)
+        elif not silent:
+            QMessageBox.information(
+                self,
+                "No Updates",
+                f"You are up to date ({info.get('current_version')}).",
+            )
+
+    def check_for_updates_manual(self):
+        """Manual update check from Help menu."""
+        self._check_for_updates(silent=False)
+
+    def open_diagnostics(self):
+        """Open diagnostics panel dialog."""
+        diagnostics_text = self._collect_diagnostics_text()
+
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Diagnostics")
+        dialog.resize(900, 620)
+
+        layout = QVBoxLayout(dialog)
+        layout.setContentsMargins(14, 14, 14, 14)
+        layout.setSpacing(10)
+
+        text = QPlainTextEdit()
+        text.setReadOnly(True)
+        text.setPlainText(diagnostics_text)
+        text.setStyleSheet("""
+            QPlainTextEdit {
+                background: #151515;
+                border: 1px solid #303030;
+                border-radius: 8px;
+                color: #d5dbe6;
+                font-family: 'Consolas', 'Monaco', monospace;
+                font-size: 12px;
+                padding: 10px;
+            }
+        """)
+        layout.addWidget(text, 1)
+
+        btn_row = QHBoxLayout()
+        btn_row.addStretch()
+
+        copy_btn = QPushButton("Copy")
+        copy_btn.clicked.connect(lambda: QApplication.clipboard().setText(text.toPlainText()))
+        btn_row.addWidget(copy_btn)
+
+        update_btn = QPushButton("Check Updates")
+        update_btn.clicked.connect(self.check_for_updates_manual)
+        btn_row.addWidget(update_btn)
+
+        close_btn = QPushButton("Close")
+        close_btn.clicked.connect(dialog.accept)
+        btn_row.addWidget(close_btn)
+        layout.addLayout(btn_row)
+
+        dialog.exec()
+
+    def _collect_diagnostics_text(self) -> str:
+        """Collect a diagnostics snapshot for support/reporting."""
+        tool_paths = self.app_settings.get("tool_paths", {})
+        conversion = self.app_settings.get("conversion", {})
+        diagnostics = self.app_settings.get("diagnostics", {})
+
+        ffmpeg_bin = tool_paths.get("ffmpeg_path") or self.video_converter.ffmpeg_path or "ffmpeg"
+        ffmpeg_version = "Unavailable"
+        try:
+            result = subprocess.run(
+                [ffmpeg_bin, "-version"],
+                capture_output=True,
+                text=True,
+                timeout=4,
+            )
+            if result.returncode == 0 and result.stdout:
+                ffmpeg_version = result.stdout.splitlines()[0].strip()
+        except Exception:
+            pass
+
+        queue_stats = self.job_queue.get_stats()
+        lines = [
+            "Multi-Converter Diagnostics",
+            f"App Version: {QApplication.applicationVersion()}",
+            f"Python: {sys.version.split()[0]}",
+            f"Qt Platform: {QApplication.platformName()}",
+            f"OS: {platform.platform()}",
+            "",
+            "Tools",
+            f"FFmpeg Path: {ffmpeg_bin}",
+            f"FFprobe Path: {self.video_converter.ffprobe_path}",
+            f"OCIO Path: {tool_paths.get('ocio_config_path', '') or '(system/default)'}",
+            f"OIIO Path: {tool_paths.get('oiio_python_path', '') or '(python env)'}",
+            f"FFmpeg Version: {ffmpeg_version}",
+            "",
+            "Policies",
+            f"Collision: {conversion.get('collision_policy', 'Increment Filename')}",
+            f"Sequence Gap: {conversion.get('sequence_gap_policy', 'Continue')}",
+            f"Metadata: {conversion.get('metadata_policy', 'Preserve')}",
+            f"Strict Preflight: {conversion.get('strict_preflight', True)}",
+            "",
+            "Diagnostics/Updates",
+            f"Show Diagnostics Menu: {diagnostics.get('show_diagnostics_menu', True)}",
+            f"Check Updates on Startup: {diagnostics.get('check_updates_on_startup', False)}",
+            f"Update Feed URL: {diagnostics.get('update_feed_url', '') or '(not set)'}",
+            "",
+            "Queue",
+            f"Total: {queue_stats.total_jobs}",
+            f"Pending: {queue_stats.pending_jobs}",
+            f"Running: {queue_stats.running_jobs}",
+            f"Completed: {queue_stats.completed_jobs}",
+            f"Skipped: {queue_stats.skipped_jobs}",
+            f"Failed: {queue_stats.failed_jobs}",
+            f"Cancelled: {queue_stats.cancelled_jobs}",
+            "",
+            f"Log File: {get_log_path()}",
+        ]
+        return "\n".join(lines)
+
 
 class SettingsDialog(QDialog):
     """Application settings dialog."""
@@ -1285,12 +2286,21 @@ class SettingsDialog(QDialog):
     FFMPEG_INSTALL_DIR = TOOLS_ROOT / "ffmpeg-auto"
     DOWNLOAD_USER_AGENT = "Multi-Converter/0.1"
 
-    def __init__(self, color_settings: dict, tool_paths: dict, parent=None):
+    def __init__(
+        self,
+        color_settings: dict,
+        tool_paths: dict,
+        conversion_settings: dict | None = None,
+        diagnostics_settings: dict | None = None,
+        parent=None,
+    ):
         super().__init__(parent)
         self.setWindowTitle("Settings")
         self.setMinimumSize(900, 740)
         self._color_settings = color_settings.copy()
         self._tool_paths = tool_paths.copy()
+        self._conversion_settings = (conversion_settings or {}).copy()
+        self._diagnostics_settings = (diagnostics_settings or {}).copy()
         self._build_ui()
         self.update_tool_statuses()
 
@@ -1347,6 +2357,23 @@ class SettingsDialog(QDialog):
             }
             QLineEdit:focus {
                 border-color: #4a9eff;
+            }
+            QComboBox {
+                background: #242424;
+                border: 1px solid #343434;
+                border-radius: 8px;
+                padding: 8px 12px;
+                color: #e5e7eb;
+                min-height: 22px;
+            }
+            QComboBox:focus {
+                border-color: #4a9eff;
+            }
+            QComboBox QAbstractItemView {
+                background: #242424;
+                border: 1px solid #343434;
+                selection-background-color: #343f51;
+                color: #e5e7eb;
             }
             QPushButton {
                 background: #2a2a2a;
@@ -1482,6 +2509,100 @@ class SettingsDialog(QDialog):
         tool_layout.addLayout(refresh_row)
 
         content_layout.addWidget(tool_frame)
+
+        conversion_frame = QFrame()
+        conversion_layout = QVBoxLayout(conversion_frame)
+        conversion_layout.setContentsMargins(0, 0, 0, 0)
+        conversion_layout.setSpacing(10)
+
+        conversion_title = QLabel("Conversion Policies")
+        conversion_title.setObjectName("sectionTitle")
+        conversion_layout.addWidget(conversion_title)
+
+        conversion_hint = QLabel("Control collision handling, sequence gaps, metadata, and preflight strictness.")
+        conversion_hint.setObjectName("sectionHint")
+        conversion_layout.addWidget(conversion_hint)
+
+        conversion_form = self._new_form_layout()
+        conversion_layout.addLayout(conversion_form)
+
+        self.collision_policy_combo = QComboBox()
+        self.collision_policy_combo.addItems(["Increment Filename", "Overwrite", "Skip Existing"])
+        self.collision_policy_combo.setCurrentText(
+            self._conversion_settings.get("collision_policy", "Increment Filename")
+        )
+        conversion_form.addRow(self._make_form_label("Output collision"), self.collision_policy_combo)
+
+        self.sequence_gap_policy_combo = QComboBox()
+        self.sequence_gap_policy_combo.addItems(["Continue", "Hold Last", "Fail"])
+        self.sequence_gap_policy_combo.setCurrentText(
+            self._conversion_settings.get("sequence_gap_policy", "Continue")
+        )
+        conversion_form.addRow(self._make_form_label("Sequence gaps"), self.sequence_gap_policy_combo)
+
+        self.metadata_policy_combo = QComboBox()
+        self.metadata_policy_combo.addItems(["Preserve", "Strip"])
+        self.metadata_policy_combo.setCurrentText(self._conversion_settings.get("metadata_policy", "Preserve"))
+        conversion_form.addRow(self._make_form_label("Metadata"), self.metadata_policy_combo)
+
+        self.strict_preflight_check = QCheckBox("Require warning confirmation before conversion start")
+        self.strict_preflight_check.setChecked(bool(self._conversion_settings.get("strict_preflight", True)))
+        self.strict_preflight_check.setStyleSheet("""
+            QCheckBox {
+                color: #cfd3db;
+                font-size: 12px;
+                spacing: 8px;
+            }
+            QCheckBox::indicator {
+                width: 16px;
+                height: 16px;
+                border-radius: 3px;
+                border: 1px solid #3b3b3b;
+                background: #232323;
+            }
+            QCheckBox::indicator:checked {
+                background: #4a9eff;
+                border-color: #4a9eff;
+            }
+        """)
+        conversion_layout.addWidget(self.strict_preflight_check)
+        content_layout.addWidget(conversion_frame)
+
+        diagnostics_frame = QFrame()
+        diagnostics_layout = QVBoxLayout(diagnostics_frame)
+        diagnostics_layout.setContentsMargins(0, 0, 0, 0)
+        diagnostics_layout.setSpacing(10)
+
+        diagnostics_title = QLabel("Diagnostics & Updates")
+        diagnostics_title.setObjectName("sectionTitle")
+        diagnostics_layout.addWidget(diagnostics_title)
+
+        diagnostics_hint = QLabel("Expose diagnostics panel and optional startup update checks.")
+        diagnostics_hint.setObjectName("sectionHint")
+        diagnostics_layout.addWidget(diagnostics_hint)
+
+        self.show_diagnostics_check = QCheckBox("Show Diagnostics entry in Help menu")
+        self.show_diagnostics_check.setChecked(
+            bool(self._diagnostics_settings.get("show_diagnostics_menu", True))
+        )
+        self.show_diagnostics_check.setStyleSheet(self.strict_preflight_check.styleSheet())
+        diagnostics_layout.addWidget(self.show_diagnostics_check)
+
+        self.check_updates_on_startup_check = QCheckBox("Check for updates on startup")
+        self.check_updates_on_startup_check.setChecked(
+            bool(self._diagnostics_settings.get("check_updates_on_startup", False))
+        )
+        self.check_updates_on_startup_check.setStyleSheet(self.strict_preflight_check.styleSheet())
+        diagnostics_layout.addWidget(self.check_updates_on_startup_check)
+
+        diagnostics_form = self._new_form_layout()
+        diagnostics_layout.addLayout(diagnostics_form)
+
+        self.update_feed_url_edit = QLineEdit(self._diagnostics_settings.get("update_feed_url", ""))
+        self.update_feed_url_edit.setPlaceholderText("https://example.com/latest.json (optional)")
+        diagnostics_form.addRow(self._make_form_label("Update feed URL"), self.update_feed_url_edit)
+
+        content_layout.addWidget(diagnostics_frame)
 
         color_frame = QFrame()
         color_layout = QVBoxLayout(color_frame)
@@ -1938,12 +3059,27 @@ class SettingsDialog(QDialog):
         def split_csv(value: str) -> list:
             return [v.strip() for v in value.split(",") if v.strip()]
 
+        ffprobe_path = self._tool_paths.get("ffprobe_path", "").strip()
+        if ffprobe_path and not Path(ffprobe_path).exists():
+            ffprobe_path = ""
+
         return {
             "tool_paths": {
                 "ffmpeg_path": self.ffmpeg_path_edit.text().strip(),
-                "ffprobe_path": self._tool_paths.get("ffprobe_path", "").strip(),
+                "ffprobe_path": ffprobe_path,
                 "ocio_config_path": self.ocio_path_edit.text().strip(),
                 "oiio_python_path": self.oiio_path_edit.text().strip(),
+            },
+            "conversion": {
+                "collision_policy": self.collision_policy_combo.currentText(),
+                "sequence_gap_policy": self.sequence_gap_policy_combo.currentText(),
+                "metadata_policy": self.metadata_policy_combo.currentText(),
+                "strict_preflight": self.strict_preflight_check.isChecked(),
+            },
+            "diagnostics": {
+                "show_diagnostics_menu": self.show_diagnostics_check.isChecked(),
+                "check_updates_on_startup": self.check_updates_on_startup_check.isChecked(),
+                "update_feed_url": self.update_feed_url_edit.text().strip(),
             },
             "color_detection": {
                 "custom_suffix_map_8": self.suffix_8.text().strip(),

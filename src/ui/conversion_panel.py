@@ -284,6 +284,7 @@ class ConversionPanel(QWidget):
         self.audio_codec_combo = QComboBox()
         self.audio_codec_combo.setStyleSheet(self.COMBO_STYLE)
         self.audio_codec_combo.addItems(["AAC", "Opus", "MP3", "Copy", "No Audio"])
+        self.audio_codec_combo.currentTextChanged.connect(self.update_audio_options)
         self.audio_codec_row = format_card.add_row("Audio Codec", self.audio_codec_combo)
         
         layout.addWidget(format_card)
@@ -338,6 +339,50 @@ class ConversionPanel(QWidget):
         self.quality_card.add_row("Preset", self.preset_combo)
         
         layout.addWidget(self.quality_card)
+
+        # Audio card
+        self.audio_card = SectionCard("Audio Settings", "#14b8a6")
+
+        self.audio_bitrate_combo = QComboBox()
+        self.audio_bitrate_combo.setStyleSheet(self.COMBO_STYLE)
+        self.audio_bitrate_combo.setEditable(True)
+        self.audio_bitrate_combo.addItems(["64", "96", "128", "160", "192", "256", "320"])
+        self.audio_bitrate_combo.setCurrentText("192")
+        self.audio_card.add_row("Bitrate (kbps)", self.audio_bitrate_combo)
+
+        self.audio_sample_rate_combo = QComboBox()
+        self.audio_sample_rate_combo.setStyleSheet(self.COMBO_STYLE)
+        self.audio_sample_rate_combo.addItems(["Original", "48000", "44100", "96000"])
+        self.audio_card.add_row("Sample Rate", self.audio_sample_rate_combo)
+
+        self.audio_channels_combo = QComboBox()
+        self.audio_channels_combo.setStyleSheet(self.COMBO_STYLE)
+        self.audio_channels_combo.addItems(["Original", "2 (Stereo)", "1 (Mono)", "6 (5.1)"])
+        self.audio_card.add_row("Channels", self.audio_channels_combo)
+
+        self.audio_loudnorm_check = QCheckBox("Loudness normalize (EBU R128)")
+        self.audio_loudnorm_check.setStyleSheet("""
+            QCheckBox {
+                color: #ccc;
+                font-size: 13px;
+                spacing: 8px;
+            }
+            QCheckBox::indicator {
+                width: 18px;
+                height: 18px;
+                border-radius: 4px;
+                border: 1px solid #383838;
+                background: #2a2a2a;
+            }
+            QCheckBox::indicator:checked {
+                background: #4a9eff;
+                border-color: #4a9eff;
+            }
+        """)
+        self.audio_card.add_widget(self.audio_loudnorm_check)
+
+        layout.addWidget(self.audio_card)
+        self.update_audio_options(self.audio_codec_combo.currentText())
         
         # Resolution card
         self.resolution_card = SectionCard("Resolution & Scaling", "#f59e0b")
@@ -932,11 +977,36 @@ class ConversionPanel(QWidget):
 
         # Keep the sequence workflow focused/clean.
         self.quality_card.setVisible(not is_sequence)
+        self.audio_card.setVisible(not is_sequence)
         self.resolution_card.setVisible(not is_sequence)
         self.hw_card.setVisible(not is_sequence)
         self.video_presets_card.setVisible(is_sequence)
         self.sequence_card.setVisible(is_sequence)
         self._sync_video_sequence_suffix()
+        self.update_audio_options(self.audio_codec_combo.currentText())
+
+    def update_audio_options(self, codec_text: str):
+        """Enable/disable advanced audio controls based on codec mode."""
+        if not hasattr(self, "audio_bitrate_combo"):
+            return
+        is_sequence = hasattr(self, "video_output_mode_combo") and self.video_output_mode_combo.currentText() == "Image Sequence"
+        codec_mode = (codec_text or "").strip()
+        audio_allowed = (not is_sequence) and codec_mode not in {"No Audio", "Copy"}
+
+        self.audio_bitrate_combo.setEnabled(audio_allowed)
+        self.audio_sample_rate_combo.setEnabled(audio_allowed)
+        self.audio_channels_combo.setEnabled(audio_allowed)
+        self.audio_loudnorm_check.setEnabled(audio_allowed)
+
+    def _get_audio_bitrate_value(self) -> int:
+        """Return audio bitrate as integer kbps from combo text."""
+        text = self.audio_bitrate_combo.currentText().strip()
+        digits = "".join(ch for ch in text if ch.isdigit())
+        try:
+            value = int(digits) if digits else 192
+        except Exception:
+            value = 192
+        return max(32, min(1024, value))
 
     def update_sequence_range_mode(self, range_mode: str):
         """Enable only range fields needed by current sequence range mode."""
@@ -1074,6 +1144,7 @@ class ConversionPanel(QWidget):
         if current_audio in compat["audio"]:
             self.audio_codec_combo.setCurrentText(current_audio)
         self.audio_codec_combo.blockSignals(False)
+        self.update_audio_options(self.audio_codec_combo.currentText())
     
     def apply_preset(self, preset: str):
         """Apply a quick preset."""
@@ -1132,6 +1203,10 @@ class ConversionPanel(QWidget):
                 "container": self.container_combo.currentText(),
                 "codec": self.codec_combo.currentText(),
                 "audio_codec": self.audio_codec_combo.currentText(),
+                "audio_bitrate_kbps": self._get_audio_bitrate_value(),
+                "audio_sample_rate": self.audio_sample_rate_combo.currentText(),
+                "audio_channels": self.audio_channels_combo.currentText(),
+                "audio_loudnorm": self.audio_loudnorm_check.isChecked(),
                 "quality_mode": self.quality_mode_combo.currentText(),
                 "crf": self.crf_slider.value(),
                 "bitrate": self.bitrate_spin.value(),

@@ -110,6 +110,44 @@ class VideoConverter:
         except (subprocess.CalledProcessError, json.JSONDecodeError) as e:
             return {"error": str(e)}
     
+    @staticmethod
+    def _resolve_file_collision(output_path: Path, policy: str) -> tuple[Path | None, bool]:
+        """Resolve output-file collisions based on user policy."""
+        if not output_path.exists():
+            return output_path, False
+
+        if policy == "Overwrite":
+            return output_path, False
+        if policy == "Skip Existing":
+            return None, True
+
+        # Increment Filename
+        counter = 1
+        while True:
+            candidate = output_path.with_name(f"{output_path.stem}_{counter:03d}{output_path.suffix}")
+            if not candidate.exists():
+                return candidate, False
+            counter += 1
+
+    @staticmethod
+    def _resolve_sequence_prefix_collision(output_dir: Path, prefix: str, ext: str, policy: str) -> tuple[str | None, bool]:
+        """Resolve image-sequence prefix collisions based on user policy."""
+        existing = any(output_dir.glob(f"{prefix}.*.{ext}"))
+        if not existing:
+            return prefix, False
+
+        if policy == "Overwrite":
+            return prefix, False
+        if policy == "Skip Existing":
+            return None, True
+
+        counter = 1
+        while True:
+            candidate = f"{prefix}_{counter:03d}"
+            if not any(output_dir.glob(f"{candidate}.*.{ext}")):
+                return candidate, False
+            counter += 1
+
     def build_ffmpeg_command(self, input_path: str, output_path: str, settings: dict) -> list:
         """Build FFmpeg command from settings."""
         cmd = [self.ffmpeg_path, "-y", "-i", input_path]
@@ -246,10 +284,32 @@ class VideoConverter:
             cmd.extend(["-an"])  # No audio
         else:
             cmd.extend(["-c:a", audio_codec])
-            if audio_codec == "aac":
-                cmd.extend(["-b:a", "192k"])
-            elif audio_codec == "libopus":
-                cmd.extend(["-b:a", "128k"])
+            if audio_codec != "copy":
+                try:
+                    bitrate_kbps = int(settings.get("audio_bitrate_kbps", 192))
+                except Exception:
+                    bitrate_kbps = 192
+                bitrate_kbps = max(32, min(1024, bitrate_kbps))
+                cmd.extend(["-b:a", f"{bitrate_kbps}k"])
+
+                sample_rate = settings.get("audio_sample_rate", "Original")
+                if sample_rate and sample_rate != "Original":
+                    cmd.extend(["-ar", str(sample_rate)])
+
+                channels = settings.get("audio_channels", "Original")
+                if channels and channels != "Original":
+                    channel_count = "".join(ch for ch in str(channels).split()[0] if ch.isdigit())
+                    if channel_count:
+                        cmd.extend(["-ac", channel_count])
+
+                if settings.get("audio_loudnorm"):
+                    cmd.extend(["-af", "loudnorm=I=-16:TP=-1.5:LRA=11"])
+
+        metadata_policy = settings.get("metadata_policy", "Preserve")
+        if metadata_policy == "Strip":
+            cmd.extend(["-map_metadata", "-1", "-map_chapters", "-1"])
+        else:
+            cmd.extend(["-map_metadata", "0"])
         
         # Container-specific options
         container = settings.get("container", "MP4").lower()
@@ -363,10 +423,20 @@ class VideoConverter:
         duration: float,
         progress_callback: Optional[Callable[[float, str], None]] = None,
         start_message: str = "Starting conversion...",
+        cancel_callback: Optional[Callable[[], bool]] = None,
     ) -> dict:
         """Run FFmpeg and parse stderr progress output."""
         ffmpeg_cmd = cmd.copy()
         ffmpeg_cmd.insert(1, "-stats")
+
+        if cancel_callback and cancel_callback():
+            return {
+                "success": False,
+                "cancelled": True,
+                "error": "Cancelled by user",
+                "elapsed_time": 0.0,
+                "elapsed_str": "0s",
+            }
 
         if progress_callback:
             progress_callback(0, start_message)
@@ -384,6 +454,21 @@ class VideoConverter:
             )
 
             for line in process.stderr:
+                if cancel_callback and cancel_callback():
+                    process.terminate()
+                    try:
+                        process.wait(timeout=2)
+                    except Exception:
+                        process.kill()
+                    total_elapsed = time.time() - start_time
+                    return {
+                        "success": False,
+                        "cancelled": True,
+                        "error": "Cancelled by user",
+                        "elapsed_time": total_elapsed,
+                        "elapsed_str": self._format_time(total_elapsed),
+                    }
+
                 stderr_output.append(line)
                 if "time=" not in line or duration <= 0:
                     continue
@@ -449,7 +534,8 @@ class VideoConverter:
     
     def convert_to_video_file(
         self, input_path: str, settings: dict,
-        progress_callback: Optional[Callable[[float, str], None]] = None
+        progress_callback: Optional[Callable[[float, str], None]] = None,
+        cancel_callback: Optional[Callable[[], bool]] = None,
     ) -> dict:
         """Convert a video file to another video container/codec."""
         input_file = Path(input_path)
@@ -459,7 +545,25 @@ class VideoConverter:
         suffix = settings.get("suffix", "_converted")
         container = self.CONTAINERS.get(settings.get("container", "MP4"), "mp4")
         output_name = f"{input_file.stem}{suffix}.{container}"
-        output_path = os.path.join(output_dir, output_name)
+        output_path = Path(output_dir) / output_name
+
+        collision_policy = settings.get("collision_policy", "Increment Filename")
+        resolved_path, skip_existing = self._resolve_file_collision(output_path, collision_policy)
+        if skip_existing:
+            return {
+                "success": True,
+                "skipped": True,
+                "output_path": str(output_path),
+                "message": "Skipped existing output",
+                "error": None,
+            }
+        if resolved_path is None:
+            return {
+                "success": False,
+                "output_path": None,
+                "error": "Failed to resolve output collision",
+            }
+        output_path = resolved_path
 
         media_info = self.get_media_info(input_path)
         try:
@@ -467,34 +571,56 @@ class VideoConverter:
         except (ValueError, TypeError):
             duration = 0
 
-        cmd = self.build_ffmpeg_command(input_path, output_path, settings)
+        cmd = self.build_ffmpeg_command(input_path, str(output_path), settings)
         result = self._run_ffmpeg_command(
             cmd,
             duration,
             progress_callback=progress_callback,
             start_message=f"Starting conversion: {input_file.name}",
+            cancel_callback=cancel_callback,
         )
 
         if result.get("success"):
-            result["output_path"] = output_path
+            result["output_path"] = str(output_path)
         else:
             result["output_path"] = None
         return result
 
     def convert_to_image_sequence(
         self, input_path: str, settings: dict,
-        progress_callback: Optional[Callable[[float, str], None]] = None
+        progress_callback: Optional[Callable[[float, str], None]] = None,
+        cancel_callback: Optional[Callable[[], bool]] = None,
     ) -> dict:
         """Convert a video file to an image sequence."""
         input_file = Path(input_path)
-        output_dir = settings.get("output_path") or str(input_file.parent)
-        Path(output_dir).mkdir(parents=True, exist_ok=True)
+        output_dir = Path(settings.get("output_path") or str(input_file.parent))
+        output_dir.mkdir(parents=True, exist_ok=True)
 
         sequence_format = settings.get("sequence_format", "PNG")
         format_info = self.SEQUENCE_FORMATS.get(sequence_format, self.SEQUENCE_FORMATS["PNG"])
         suffix = settings.get("suffix", "_frames")
         sequence_prefix = f"{input_file.stem}{suffix}"
-        output_pattern = os.path.join(output_dir, f"{sequence_prefix}.%04d.{format_info['ext']}")
+
+        collision_policy = settings.get("collision_policy", "Increment Filename")
+        resolved_prefix, skip_existing = self._resolve_sequence_prefix_collision(
+            output_dir,
+            sequence_prefix,
+            format_info["ext"],
+            collision_policy,
+        )
+        if skip_existing:
+            return {
+                "success": True,
+                "skipped": True,
+                "output_path": str(output_dir / f"{sequence_prefix}.%04d.{format_info['ext']}"),
+                "output_dir": str(output_dir),
+                "message": "Skipped existing sequence",
+                "error": None,
+            }
+        if not resolved_prefix:
+            return {"success": False, "output_path": None, "error": "Failed to resolve sequence collision"}
+
+        output_pattern = str(output_dir / f"{resolved_prefix}.%04d.{format_info['ext']}")
 
         media_info = self.get_media_info(input_path)
         try:
@@ -537,25 +663,27 @@ class VideoConverter:
             duration,
             progress_callback=progress_callback,
             start_message=f"Extracting sequence: {input_file.name}",
+            cancel_callback=cancel_callback,
         )
 
         if result.get("success"):
             result["output_path"] = output_pattern
-            result["output_dir"] = output_dir
+            result["output_dir"] = str(output_dir)
         else:
             result["output_path"] = None
         return result
 
     def convert(self, input_path: str, settings: dict,
-                progress_callback: Optional[Callable[[float, str], None]] = None) -> dict:
+                progress_callback: Optional[Callable[[float, str], None]] = None,
+                cancel_callback: Optional[Callable[[], bool]] = None) -> dict:
         """
         Convert a video file.
 
         Supports both regular video output and image-sequence output.
         """
         if settings.get("output_mode") == "Image Sequence":
-            return self.convert_to_image_sequence(input_path, settings, progress_callback)
-        return self.convert_to_video_file(input_path, settings, progress_callback)
+            return self.convert_to_image_sequence(input_path, settings, progress_callback, cancel_callback)
+        return self.convert_to_video_file(input_path, settings, progress_callback, cancel_callback)
     
     def get_available_hw_encoders(self) -> list:
         """Check which hardware encoders are available and working."""

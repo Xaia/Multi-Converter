@@ -21,6 +21,7 @@ class JobStatus(Enum):
     PENDING = "pending"
     RUNNING = "running"
     COMPLETED = "completed"
+    SKIPPED = "skipped"
     FAILED = "failed"
     CANCELLED = "cancelled"
 
@@ -45,6 +46,7 @@ class Job:
     error: Optional[str] = None
     start_time: Optional[float] = None
     end_time: Optional[float] = None
+    cancel_requested: bool = False
 
 
 @dataclass
@@ -54,7 +56,9 @@ class QueueStats:
     pending_jobs: int = 0
     running_jobs: int = 0
     completed_jobs: int = 0
+    skipped_jobs: int = 0
     failed_jobs: int = 0
+    cancelled_jobs: int = 0
 
 
 class JobQueue:
@@ -146,6 +150,9 @@ class JobQueue:
         with self._lock:
             self.jobs[job_id] = job
             self.job_order.append(job_id)
+            if self._running and self._executor is not None:
+                future = self._executor.submit(self._process_job, job)
+                self._futures[job_id] = future
         
         return job_id
     
@@ -174,14 +181,24 @@ class JobQueue:
             if job_id in self.jobs:
                 job = self.jobs[job_id]
                 if job.status in [JobStatus.PENDING, JobStatus.RUNNING]:
-                    job.status = JobStatus.CANCELLED
-                    job.status_message = "Cancelled by user"
+                    job.cancel_requested = True
+
+                    if job.status == JobStatus.PENDING:
+                        job.status = JobStatus.CANCELLED
+                        job.status_message = "Cancelled by user"
                     
                     # Cancel future if running
                     if job_id in self._futures:
                         self._futures[job_id].cancel()
                     
-                    return True
+                    cancelled = True
+                else:
+                    cancelled = False
+            else:
+                cancelled = False
+        if cancelled:
+            self._check_queue_complete()
+            return True
         return False
     
     def clear_completed(self):
@@ -189,7 +206,7 @@ class JobQueue:
         with self._lock:
             to_remove = [
                 job_id for job_id, job in self.jobs.items()
-                if job.status in [JobStatus.COMPLETED, JobStatus.FAILED, JobStatus.CANCELLED]
+                if job.status in [JobStatus.COMPLETED, JobStatus.SKIPPED, JobStatus.FAILED, JobStatus.CANCELLED]
             ]
             for job_id in to_remove:
                 del self.jobs[job_id]
@@ -225,13 +242,27 @@ class JobQueue:
                     stats.running_jobs += 1
                 elif job.status == JobStatus.COMPLETED:
                     stats.completed_jobs += 1
+                elif job.status == JobStatus.SKIPPED:
+                    stats.skipped_jobs += 1
                 elif job.status == JobStatus.FAILED:
                     stats.failed_jobs += 1
+                elif job.status == JobStatus.CANCELLED:
+                    stats.cancelled_jobs += 1
         return stats
     
     def _process_job(self, job: Job):
         """Process a single job."""
         # Update status
+        if job.cancel_requested:
+            job.status = JobStatus.CANCELLED
+            job.start_time = time.time()
+            job.end_time = job.start_time
+            job.status_message = "Cancelled by user"
+            if self._on_job_failed:
+                self._on_job_failed(job)
+            self._check_queue_complete()
+            return
+
         job.status = JobStatus.RUNNING
         job.start_time = time.time()
         job.status_message = "Starting..."
@@ -242,6 +273,8 @@ class JobQueue:
             self._on_job_started(job)
         
         def progress_callback(progress: float, message: str):
+            if job.cancel_requested:
+                raise RuntimeError("Cancelled by user")
             job.progress = progress
             job.status_message = message
             if self._on_job_progress:
@@ -255,7 +288,8 @@ class JobQueue:
                 result = self.video_converter.convert(
                     job.input_path, 
                     job.settings,
-                    progress_callback
+                    progress_callback,
+                    cancel_callback=lambda: job.cancel_requested,
                 )
             else:
                 if self.image_converter is None:
@@ -263,13 +297,29 @@ class JobQueue:
                 result = self.image_converter.convert(
                     job.input_path,
                     job.settings,
-                    progress_callback
+                    progress_callback,
+                    cancel_callback=lambda: job.cancel_requested,
                 )
             
             # Update job with result
             job.end_time = time.time()
-            
-            if result.get("success"):
+
+            if result.get("cancelled"):
+                job.status = JobStatus.CANCELLED
+                job.error = result.get("error", "Cancelled by user")
+                job.status_message = "Cancelled by user"
+                logger.info("Cancelled job %s", job.id)
+                if self._on_job_failed:
+                    self._on_job_failed(job)
+            elif result.get("success") and result.get("skipped"):
+                job.status = JobStatus.SKIPPED
+                job.output_path = result.get("output_path")
+                job.progress = 100
+                job.status_message = result.get("message", "Skipped")
+                logger.info("Skipped job %s (%s)", job.id, job.output_path)
+                if self._on_job_completed:
+                    self._on_job_completed(job)
+            elif result.get("success"):
                 job.status = JobStatus.COMPLETED
                 job.output_path = result.get("output_path")
                 job.progress = 100
@@ -291,9 +341,14 @@ class JobQueue:
                     
         except Exception as e:
             job.end_time = time.time()
-            job.status = JobStatus.FAILED
-            job.error = str(e)
-            job.status_message = f"Error: {e}"
+            if job.cancel_requested:
+                job.status = JobStatus.CANCELLED
+                job.error = "Cancelled by user"
+                job.status_message = "Cancelled by user"
+            else:
+                job.status = JobStatus.FAILED
+                job.error = str(e)
+                job.status_message = f"Error: {e}"
 
             logger.exception("Unhandled exception in job %s", job.id)
             
@@ -307,34 +362,47 @@ class JobQueue:
         """Check if all jobs are complete."""
         stats = self.get_stats()
         if stats.pending_jobs == 0 and stats.running_jobs == 0:
+            self._running = False
             if self._on_queue_completed:
                 self._on_queue_completed()
     
     def start(self):
         """Start processing the queue."""
-        if self._running:
-            return
-        
-        self._running = True
-        self._executor = ThreadPoolExecutor(max_workers=self.max_workers)
-        
-        # Submit all pending jobs
         with self._lock:
+            if not self._running:
+                self._running = True
+                self._executor = ThreadPoolExecutor(max_workers=self.max_workers)
+
+            # Submit all pending jobs not already submitted
             for job_id in self.job_order:
+                if job_id in self._futures:
+                    continue
                 job = self.jobs.get(job_id)
-                if job and job.status == JobStatus.PENDING:
+                if job and job.status == JobStatus.PENDING and self._executor is not None:
                     future = self._executor.submit(self._process_job, job)
                     self._futures[job_id] = future
     
     def stop(self):
         """Stop processing the queue."""
         self._running = False
-        
-        if self._executor:
-            self._executor.shutdown(wait=False)
-            self._executor = None
-        
-        self._futures.clear()
+
+        with self._lock:
+            for job in self.jobs.values():
+                if job.status == JobStatus.PENDING:
+                    job.status = JobStatus.CANCELLED
+                    job.status_message = "Cancelled by user"
+                    job.cancel_requested = True
+                elif job.status == JobStatus.RUNNING:
+                    job.cancel_requested = True
+
+            for future in self._futures.values():
+                future.cancel()
+
+            if self._executor:
+                self._executor.shutdown(wait=False)
+                self._executor = None
+
+            self._futures.clear()
     
     def is_running(self) -> bool:
         """Check if the queue is processing."""

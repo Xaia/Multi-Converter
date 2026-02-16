@@ -61,6 +61,11 @@ This document lists the currently implemented features in the app (UI, conversio
 - Output container: `MP4`, `WebM`, `MKV`, `MOV`, `AVI`.
 - Video codec options (container-aware compatibility filtering).
 - Audio codec options (container-aware compatibility filtering).
+- Advanced audio controls (for re-encode modes):
+- Audio bitrate (kbps)
+- Audio sample rate (`Original`, `48000`, `44100`, `96000`)
+- Audio channel layout (`Original`, stereo, mono, 5.1)
+- Loudness normalization toggle (EBU R128 `loudnorm`)
 - Quality mode selector:
 - `CRF (Constant Quality)`
 - `Bitrate`
@@ -211,6 +216,25 @@ This document lists the currently implemented features in the app (UI, conversio
 - `raw`, `lin_srgb`, `acescg`, `srgb_texture`
 - Custom pattern lists (comma-separated) for the same categories.
 
+### 9.5 Conversion Policy Controls
+- Output collision policy:
+- `Increment Filename`
+- `Overwrite`
+- `Skip Existing`
+- Sequence gap handling policy:
+- `Continue`
+- `Hold Last`
+- `Fail`
+- Metadata policy:
+- `Preserve`
+- `Strip`
+- Strict preflight toggle for warning-confirmation behavior.
+
+### 9.6 Diagnostics and Update Preferences
+- Toggle to show/hide Diagnostics actions in Help menu.
+- Optional startup update check toggle.
+- Configurable update-feed URL for update checks.
+
 ## 10. Color Auto-Detection Behavior
 - Filename/name-hint-based colorspace detection.
 - Optional bit-depth-aware custom suffix maps.
@@ -230,9 +254,13 @@ This document lists the currently implemented features in the app (UI, conversio
 - Container remux/encode path.
 - Codec mapping from UI labels.
 - Audio codec mapping with `No Audio` support.
+- Audio bitrate/sample-rate/channel controls for re-encoded audio streams.
+- Optional loudness normalization audio filter (`loudnorm`).
 - MP4 faststart flag.
 - Resolution scaling/padding.
 - Optional FPS conversion.
+- Metadata policy support (`Preserve` or `Strip`) for FFmpeg outputs.
+- Output collision handling policy for both single-file and sequence outputs.
 
 ### 11.2 Quality/Rate Control
 - CRF path for supported codecs.
@@ -276,6 +304,8 @@ This document lists the currently implemented features in the app (UI, conversio
 - Auto-detect input colorspace option.
 - Output suffix auto-derived from output colorspace when suffix not provided.
 - Existing colorspace suffixes are stripped from basename before output naming.
+- Metadata policy support for image outputs (`Preserve` / `Strip`).
+- Output collision handling policy (`Increment`, `Overwrite`, `Skip Existing`).
 
 ### 12.2 EXR-Specific Output Controls
 - Compression option mapping.
@@ -294,6 +324,10 @@ This document lists the currently implemented features in the app (UI, conversio
 ### 12.5 Image Sequence -> MP4 Conversion
 - Sequence grouping support from selected files.
 - Can auto-expand to sibling frames when one numbered frame is selected.
+- Sequence gap policy support:
+- `Continue` (ignore missing frame numbers)
+- `Hold Last` (duplicate previous frame to fill gaps)
+- `Fail` (abort conversion when gaps are detected)
 - Optional OIIO+OCIO preprocessing of frames before encode (especially EXR).
 - FFmpeg encode to MP4 with configurable codec/preset/CRF/FPS.
 
@@ -307,21 +341,61 @@ This document lists the currently implemented features in the app (UI, conversio
 - Supports cancelling/removing/clearing jobs.
 - Aggregated overall progress computation.
 - Queue-complete callback flow and per-job callbacks.
+- Supports per-job cancel requests and cancel propagation into converters.
+- Includes `Skipped` status for policy-based skip outcomes.
 
-## 14. Conversion UX Flow and Feedback
+## 14. Job Monitoring Panel
+- Dedicated Jobs panel in main window with live per-job rows.
+- Per-job status and progress columns.
+- Context actions:
+- Retry selected failed/cancelled job
+- Cancel selected pending/running job
+- Open output folder
+- Copy error text
+- Batch actions:
+- Retry all failed jobs
+- Clear job history list
+- Export last report
+
+## 15. Conversion UX Flow and Feedback
 - Convert button starts queued processing.
 - Stop button interrupts queue processing.
 - Progress bar and status text updates during conversion.
 - Completion summary includes completed/failed counts.
 - Elapsed time display on success.
 - Failure dialog summarizes up to first 5 failures and points to log path.
+- Profile-lock behavior during active conversion:
+- disables preset/settings/input profile controls while queue runs
+- unlocks when queue ends/stops
+- Preflight validation before queue start:
+- tool/path validation
+- range validation
+- policy validation
+- optional warning confirmation in strict mode
 
-## 15. Logging and Diagnostics
+## 16. Logging and Diagnostics
 - Rotating file logger (`~/.config/multi-converter/logs/app.log`).
 - Console logging at INFO and file logging at DEBUG.
 - Exceptions in conversion paths are logged with stack traces.
+- Diagnostics dialog (Help menu):
+- app/runtime/tool snapshot
+- queue stats snapshot
+- log file location
+- copy diagnostics text
+- Optional startup/manual update checks via configured update feed URL.
 
-## 16. Persistence and Config Files
+## 17. Reports
+- Exportable conversion report (JSON or CSV).
+- Report includes:
+- job id
+- input path
+- output path
+- status
+- error/message
+- per-job timestamps
+- run summary totals
+
+## 18. Persistence and Config Files
 - App settings file:
 - `~/.config/multi-converter/settings.json`
 - Presets directory:
@@ -331,7 +405,8 @@ This document lists the currently implemented features in the app (UI, conversio
 - Settings persisted:
 - tool paths
 - color detection settings
+- conversion policy settings
+- diagnostics/update settings
 
-## 17. About Dialog
+## 19. About Dialog
 - Built-in About window with app name/version and high-level capabilities.
-

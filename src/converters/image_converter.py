@@ -2,6 +2,7 @@
 Multi-Converter - Image Converter Module
 """
 import os
+import re
 import time
 import sys
 import importlib
@@ -410,6 +411,59 @@ class ImageConverter:
         text = text.replace("--", "-").replace("/", "-")
         return text.strip("-").lower()
 
+    @staticmethod
+    def _resolve_file_collision(output_path: Path, policy: str) -> tuple[Path | None, bool]:
+        """Resolve output collisions for single-file outputs."""
+        if not output_path.exists():
+            return output_path, False
+        if policy == "Overwrite":
+            return output_path, False
+        if policy == "Skip Existing":
+            return None, True
+
+        counter = 1
+        while True:
+            candidate = output_path.with_name(f"{output_path.stem}_{counter:03d}{output_path.suffix}")
+            if not candidate.exists():
+                return candidate, False
+            counter += 1
+
+    @staticmethod
+    def _expand_sequence_for_gaps(sequence_files: list[str], gap_policy: str) -> tuple[list[str] | None, list[int]]:
+        """Return sequence with gap handling applied and missing frame list."""
+        frame_map = {}
+        for frame_path in sequence_files:
+            match = re.search(r"(\d+)$", Path(frame_path).stem)
+            if not match:
+                return sequence_files, []
+            frame_map[int(match.group(1))] = frame_path
+
+        if len(frame_map) < 2:
+            return sequence_files, []
+
+        frame_numbers = sorted(frame_map.keys())
+        start_num = frame_numbers[0]
+        end_num = frame_numbers[-1]
+        missing = [n for n in range(start_num, end_num + 1) if n not in frame_map]
+        if not missing:
+            return [frame_map[n] for n in frame_numbers], []
+
+        if gap_policy == "Fail":
+            return None, missing
+        if gap_policy == "Continue":
+            return [frame_map[n] for n in frame_numbers], missing
+
+        # Hold Last
+        expanded = []
+        last_path = None
+        for frame_num in range(start_num, end_num + 1):
+            if frame_num in frame_map:
+                last_path = frame_map[frame_num]
+                expanded.append(last_path)
+            elif last_path:
+                expanded.append(last_path)
+        return expanded, missing
+
     def _strip_colorspace_suffix(self, stem: str, settings: dict) -> str:
         """Remove trailing colorspace suffixes from a filename stem."""
         detection_settings = settings.get("color_detection", settings)
@@ -637,6 +691,7 @@ class ImageConverter:
         input_path: str,
         settings: dict,
         progress_callback: Optional[Callable[[float, str], None]] = None,
+        cancel_callback: Optional[Callable[[], bool]] = None,
     ) -> dict:
         """Convert an image sequence (EXR/JPG/PNG) to MP4 video."""
         sequence_files = [str(Path(p)) for p in settings.get("sequence_files", []) if Path(p).exists()]
@@ -645,6 +700,20 @@ class ImageConverter:
         sequence_files = sorted(set(sequence_files))
         if not sequence_files:
             return {"success": False, "output_path": None, "error": "No valid sequence files found"}
+
+        if cancel_callback and cancel_callback():
+            return {"success": False, "output_path": None, "cancelled": True, "error": "Cancelled by user"}
+
+        gap_policy = settings.get("sequence_gap_policy", "Continue")
+        sequence_files, missing_frames = self._expand_sequence_for_gaps(sequence_files, gap_policy)
+        if sequence_files is None:
+            return {
+                "success": False,
+                "output_path": None,
+                "error": f"Sequence has missing frames and gap policy is Fail ({len(missing_frames)} missing).",
+            }
+        if cancel_callback and cancel_callback():
+            return {"success": False, "output_path": None, "cancelled": True, "error": "Cancelled by user"}
 
         output_dir = settings.get("output_path") or str(Path(sequence_files[0]).parent)
         try:
@@ -655,7 +724,20 @@ class ImageConverter:
         sequence_name = settings.get("sequence_name") or Path(sequence_files[0]).stem
         suffix_text = settings.get("suffix", "").strip() or "_video"
         suffix = suffix_text if suffix_text.startswith("_") else f"_{suffix_text}"
-        output_path = str(Path(output_dir) / f"{sequence_name}{suffix}.mp4")
+        output_candidate = Path(output_dir) / f"{sequence_name}{suffix}.mp4"
+        collision_policy = settings.get("collision_policy", "Increment Filename")
+        resolved_output, skip_existing = self._resolve_file_collision(output_candidate, collision_policy)
+        if skip_existing:
+            return {
+                "success": True,
+                "skipped": True,
+                "output_path": str(output_candidate),
+                "error": None,
+                "message": "Skipped existing output",
+            }
+        if resolved_output is None:
+            return {"success": False, "output_path": None, "error": "Failed to resolve output collision"}
+        output_path = str(resolved_output)
 
         ffmpeg_bin = settings.get("ffmpeg_path") or self.ffmpeg_path or "ffmpeg"
         fps = float(settings.get("sequence_video_fps", 24) or 24)
@@ -679,7 +761,7 @@ class ImageConverter:
             if ocio_error:
                 return {"success": False, "output_path": None, "error": ocio_error}
 
-        temp_dir = Path(tempfile.mkdtemp(prefix="mc_seq_", dir="/tmp"))
+        temp_dir = Path(tempfile.mkdtemp(prefix="mc_seq_"))
         start_time = time.time()
         try:
             source_ext = Path(sequence_files[0]).suffix.lower()
@@ -687,6 +769,8 @@ class ImageConverter:
             prep_span = 60.0 if process_with_oiio else 20.0
 
             for index, frame_path in enumerate(sequence_files, start=1):
+                if cancel_callback and cancel_callback():
+                    return {"success": False, "output_path": None, "cancelled": True, "error": "Cancelled by user"}
                 prepared_path = temp_dir / f"frame_{index:06d}{prepared_ext}"
                 if process_with_oiio:
                     prep_error = self._prepare_frame_for_video(frame_path, str(prepared_path), settings)
@@ -726,10 +810,17 @@ class ImageConverter:
                 "yuv420p",
                 "-movflags",
                 "+faststart",
-                output_path,
             ]
             if codec == "libx265":
                 cmd.extend(["-tag:v", "hvc1"])
+
+            metadata_policy = settings.get("metadata_policy", "Preserve")
+            if metadata_policy == "Strip":
+                cmd.extend(["-map_metadata", "-1", "-map_chapters", "-1"])
+            else:
+                cmd.extend(["-map_metadata", "0"])
+
+            cmd.append(output_path)
 
             duration = max(0.001, len(sequence_files) / fps)
             encode_base = 70.0 if process_with_oiio else 25.0
@@ -748,6 +839,21 @@ class ImageConverter:
 
             stderr_output = []
             for line in process.stderr:
+                if cancel_callback and cancel_callback():
+                    process.terminate()
+                    try:
+                        process.wait(timeout=2)
+                    except Exception:
+                        process.kill()
+                    elapsed = time.time() - start_time
+                    return {
+                        "success": False,
+                        "cancelled": True,
+                        "output_path": None,
+                        "error": "Cancelled by user",
+                        "elapsed_time": elapsed,
+                        "elapsed_str": self._format_time(elapsed),
+                    }
                 stderr_output.append(line)
                 t = self._parse_ffmpeg_time(line)
                 if t is None:
@@ -775,6 +881,7 @@ class ImageConverter:
                 "error": None,
                 "elapsed_time": elapsed,
                 "elapsed_str": elapsed_str,
+                "gap_warnings": missing_frames,
             }
         except Exception as e:
             logger.exception("Sequence-to-video conversion failed")
@@ -782,8 +889,13 @@ class ImageConverter:
         finally:
             shutil.rmtree(temp_dir, ignore_errors=True)
     
-    def convert(self, input_path: str, settings: dict,
-                progress_callback: Optional[Callable[[float, str], None]] = None) -> dict:
+    def convert(
+        self,
+        input_path: str,
+        settings: dict,
+        progress_callback: Optional[Callable[[float, str], None]] = None,
+        cancel_callback: Optional[Callable[[], bool]] = None,
+    ) -> dict:
         """
         Convert an image file.
         
@@ -796,7 +908,10 @@ class ImageConverter:
             dict with 'success', 'output_path', 'error' keys
         """
         if settings.get("image_output_mode") == "Video (Sequence -> MP4)":
-            return self.convert_sequence_to_video(input_path, settings, progress_callback)
+            return self.convert_sequence_to_video(input_path, settings, progress_callback, cancel_callback)
+
+        if cancel_callback and cancel_callback():
+            return {"success": False, "output_path": None, "cancelled": True, "error": "Cancelled by user"}
 
         if not self._ensure_oiio(settings):
             return {
@@ -864,7 +979,20 @@ class ImageConverter:
 
             base_stem = self._strip_colorspace_suffix(input_file.stem, settings)
             output_name = f"{base_stem}{suffix}.{out_format}"
-            output_path = os.path.join(output_dir, output_name)
+            output_path = Path(output_dir) / output_name
+            collision_policy = settings.get("collision_policy", "Increment Filename")
+            resolved_path, skip_existing = self._resolve_file_collision(output_path, collision_policy)
+            if skip_existing:
+                return {
+                    "success": True,
+                    "skipped": True,
+                    "output_path": str(output_path),
+                    "error": None,
+                    "message": "Skipped existing output",
+                }
+            if resolved_path is None:
+                return {"success": False, "output_path": None, "error": "Failed to resolve output collision"}
+            output_path = resolved_path
             
             if progress_callback:
                 progress_callback(40, f"Converting: {input_cs} → {output_cs}")
@@ -880,6 +1008,16 @@ class ImageConverter:
             out_type = self.BIT_DEPTHS.get(bit_depth, oiio.HALF)
             
             out_spec = oiio.ImageSpec(spec.width, spec.height, spec.nchannels, out_type)
+
+            if settings.get("metadata_policy", "Preserve") == "Preserve":
+                for attr in list(getattr(spec, "extra_attribs", [])):
+                    try:
+                        name = attr.name
+                        if name in {"oiio:ColorSpace", "compression"}:
+                            continue
+                        out_spec.attribute(name, attr.value)
+                    except Exception:
+                        continue
             
             # Set output format options
             if out_format == "exr":
@@ -912,10 +1050,10 @@ class ImageConverter:
             write_ok = True
             if out_format == "exr" and settings.get("mipmap", False):
                 # Write with mipmaps
-                write_ok = out_buf.write(output_path, oiio.FLOAT, "openexr")
+                write_ok = out_buf.write(str(output_path), oiio.FLOAT, "openexr")
                 # Note: Full mipmap generation would require oiio.ImageBufAlgo.make_texture
             else:
-                write_ok = out_buf.write(output_path)
+                write_ok = out_buf.write(str(output_path))
             
             if not write_ok or out_buf.has_error:
                 err = out_buf.geterror() or "Failed to write output"
@@ -925,7 +1063,7 @@ class ImageConverter:
             if out_format == "png" and settings.get("png_hdr_tagging"):
                 if progress_callback:
                     progress_callback(90, "Applying PNG HDR tags...")
-                tag_error = self._tag_png_hdr(output_path, settings)
+                tag_error = self._tag_png_hdr(str(output_path), settings)
                 if tag_error:
                     return {
                         "success": False,
@@ -942,7 +1080,7 @@ class ImageConverter:
             
             return {
                 "success": True, 
-                "output_path": output_path, 
+                "output_path": str(output_path), 
                 "error": None,
                 "elapsed_time": total_elapsed,
                 "elapsed_str": elapsed_str
