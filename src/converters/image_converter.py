@@ -5,6 +5,11 @@ import os
 import time
 import sys
 import importlib
+import shutil
+import subprocess
+import struct
+import tempfile
+import zlib
 from pathlib import Path
 from typing import Optional, Callable
 from dataclasses import dataclass
@@ -32,6 +37,7 @@ logger = get_logger(__name__)
 @dataclass
 class ImageSettings:
     """Image conversion settings."""
+    image_output_mode: str = "Image Files"
     format: str = "EXR"
     bit_depth: str = "16-bit Half Float"
     compression: str = "ZIP"
@@ -41,6 +47,13 @@ class ImageSettings:
     mipmap: bool = False
     tile_size: str = "64x64"
     jpeg_quality: int = 95
+    sequence_video_fps: str = "24"
+    sequence_video_codec: str = "H.264 (libx264)"
+    sequence_video_preset: str = "medium"
+    sequence_video_crf: int = 18
+    png_hdr_tagging: bool = False
+    png_hdr_preset: str = "BT.2100 PQ (BT.2020 primaries, full range)"
+    png_strip_conflicts: bool = True
     output_path: str = ""
     suffix: str = "_converted"
 
@@ -72,6 +85,14 @@ class ImageConverter:
         "DWAA": "dwaa",
         "DWAB": "dwab",
     }
+
+    PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+    PNG_HDR_PRESETS = {
+        "BT.2100 PQ (BT.2020 primaries, full range)": {"cp": 9, "tc": 16, "mc": 0, "full": True},
+        "BT.2100 HLG (BT.2020 primaries, full range)": {"cp": 9, "tc": 18, "mc": 0, "full": True},
+        "sRGB (BT.709 primaries, full range)": {"cp": 1, "tc": 13, "mc": 0, "full": True},
+    }
+    PNG_CONFLICTING_CHUNKS = {b"sRGB", b"gAMA", b"cHRM", b"iCCP"}
     
     # Common color spaces
     COLORSPACES = [
@@ -111,6 +132,7 @@ class ImageConverter:
     def __init__(self):
         self.ocio_config = None
         self._detector = ColorSpaceDetector()
+        self.ffmpeg_path = "ffmpeg"
         self._init_ocio()
 
     def _ensure_oiio(self, settings: Optional[dict] = None) -> bool:
@@ -432,6 +454,333 @@ class ImageConverter:
                 break
 
         return cleaned.rstrip("_- ")
+
+    def _read_png_chunks(self, data: bytes) -> list:
+        """Read PNG chunks as a list of [type, data]."""
+        if not data.startswith(self.PNG_SIGNATURE):
+            raise ValueError("Not a PNG file")
+
+        chunks = []
+        pos = len(self.PNG_SIGNATURE)
+        data_len = len(data)
+        while pos + 8 <= data_len:
+            length = struct.unpack(">I", data[pos:pos + 4])[0]
+            pos += 4
+            chunk_type = data[pos:pos + 4]
+            pos += 4
+
+            if pos + length + 4 > data_len:
+                raise ValueError("Truncated PNG or invalid chunk length")
+
+            chunk_data = data[pos:pos + length]
+            pos += length
+            pos += 4  # CRC
+
+            chunks.append([chunk_type, chunk_data])
+            if chunk_type == b"IEND":
+                break
+        return chunks
+
+    def _write_png_chunks(self, chunks: list) -> bytes:
+        """Write PNG chunk list back to a PNG byte stream."""
+        out = bytearray(self.PNG_SIGNATURE)
+        for chunk_type, chunk_data in chunks:
+            out.extend(struct.pack(">I", len(chunk_data)))
+            out.extend(chunk_type)
+            out.extend(chunk_data)
+            out.extend(struct.pack(">I", zlib.crc32(chunk_type + chunk_data) & 0xFFFFFFFF))
+        return bytes(out)
+
+    def _add_cicp_chunk(
+        self,
+        chunks: list,
+        cp: int,
+        tc: int,
+        mc: int,
+        full_range: bool,
+        strip_conflicts: bool = True,
+    ) -> list:
+        """Insert or replace PNG cICP chunk."""
+        output_chunks = [chunk for chunk in chunks if chunk[0] != b"cICP"]
+        if strip_conflicts:
+            output_chunks = [chunk for chunk in output_chunks if chunk[0] not in self.PNG_CONFLICTING_CHUNKS]
+
+        frf = 1 if full_range else 0
+        cicp_data = bytes([cp, tc, mc, frf])
+
+        result = []
+        inserted = False
+        for chunk_type, chunk_data in output_chunks:
+            result.append([chunk_type, chunk_data])
+            if not inserted and chunk_type == b"IHDR":
+                result.append([b"cICP", cicp_data])
+                inserted = True
+
+        if not inserted:
+            for idx in range(len(result) - 1, -1, -1):
+                if result[idx][0] == b"IEND":
+                    result.insert(idx, [b"cICP", cicp_data])
+                    inserted = True
+                    break
+        if not inserted:
+            result.append([b"cICP", cicp_data])
+
+        return result
+
+    def _tag_png_hdr(self, path: str, settings: dict) -> Optional[str]:
+        """Apply PNG HDR cICP tagging to an output PNG file."""
+        if not settings.get("png_hdr_tagging"):
+            return None
+
+        preset_name = settings.get("png_hdr_preset") or "BT.2100 PQ (BT.2020 primaries, full range)"
+        preset = self.PNG_HDR_PRESETS.get(preset_name)
+        if preset is None:
+            return f"Unknown PNG HDR preset: {preset_name}"
+
+        try:
+            png_bytes = Path(path).read_bytes()
+            chunks = self._read_png_chunks(png_bytes)
+            tagged_chunks = self._add_cicp_chunk(
+                chunks,
+                cp=int(preset["cp"]),
+                tc=int(preset["tc"]),
+                mc=int(preset["mc"]),
+                full_range=bool(preset["full"]),
+                strip_conflicts=bool(settings.get("png_strip_conflicts", True)),
+            )
+            Path(path).write_bytes(self._write_png_chunks(tagged_chunks))
+            return None
+        except Exception as e:
+            logger.exception("Failed to tag PNG HDR metadata for %s", path)
+            return str(e)
+
+    def _parse_ffmpeg_time(self, line: str) -> Optional[float]:
+        """Parse FFmpeg stderr line time=HH:MM:SS.xx into seconds."""
+        if "time=" not in line:
+            return None
+        try:
+            value = line.split("time=")[1].split()[0]
+            hh, mm, ss = value.split(":")
+            return float(hh) * 3600 + float(mm) * 60 + float(ss)
+        except Exception:
+            return None
+
+    def _should_process_sequence_with_oiio(self, sequence_files: list, settings: dict) -> bool:
+        """Return True when sequence frames should be color-processed with OIIO before encoding."""
+        if not sequence_files:
+            return False
+
+        first_ext = Path(sequence_files[0]).suffix.lower()
+        if first_ext == ".exr":
+            return True
+
+        input_cs = settings.get("input_colorspace", "Auto-detect")
+        output_cs = settings.get("output_colorspace", "sRGB - Display")
+        if input_cs not in {"Auto-detect", "sRGB - Display", "sRGB - Texture"}:
+            return True
+        if output_cs not in {"sRGB - Display", "Raw", "Raw (No Conversion)"}:
+            return True
+        return False
+
+    def _prepare_frame_for_video(self, frame_path: str, output_png: str, settings: dict) -> Optional[str]:
+        """Read one frame with OIIO/OCIO and write an 8-bit PNG for video encoding."""
+        buf = oiio.ImageBuf(frame_path)
+        if buf.has_error:
+            return buf.geterror() or f"Failed to read frame: {frame_path}"
+
+        try:
+            spec = buf.spec()
+            pixels = buf.get_pixels(oiio.FLOAT)
+        except Exception as e:
+            return f"Failed reading pixels: {e}"
+
+        input_cs = settings.get("input_colorspace", "Auto-detect")
+        if input_cs == "Auto-detect":
+            input_cs = self.detect_colorspace(frame_path, settings=settings)
+
+        output_cs = settings.get("output_colorspace", "sRGB - Display")
+        if output_cs in {"ACEScg", "ACES2065-1", "Linear Rec.709 (sRGB)", "Raw", "Raw (No Conversion)"}:
+            output_cs = "sRGB - Display"
+
+        try:
+            pixels = self.apply_colorspace_transform(pixels, input_cs, output_cs)
+        except Exception as e:
+            return f"Color conversion failed: {e}"
+
+        if pixels.ndim == 2:
+            pixels = np.stack([pixels, pixels, pixels], axis=-1)
+        if pixels.ndim != 3:
+            return "Unsupported frame dimensions"
+
+        channels = pixels.shape[2]
+        if channels == 1:
+            pixels = np.repeat(pixels, 3, axis=2)
+        elif channels >= 3:
+            pixels = pixels[:, :, :3]
+        else:
+            return "Unsupported channel count"
+
+        pixels = np.nan_to_num(pixels, nan=0.0, posinf=1.0, neginf=0.0)
+        pixels = np.clip(pixels, 0.0, 1.0)
+        pixels_u8 = (pixels * 255.0 + 0.5).astype(np.uint8)
+
+        out_spec = oiio.ImageSpec(spec.width, spec.height, 3, oiio.UINT8)
+        out_buf = oiio.ImageBuf(out_spec)
+        out_buf.set_pixels(oiio.ROI.All, pixels_u8)
+        write_ok = out_buf.write(output_png)
+        if not write_ok or out_buf.has_error:
+            return out_buf.geterror() or f"Failed to write prepared frame: {output_png}"
+        return None
+
+    def convert_sequence_to_video(
+        self,
+        input_path: str,
+        settings: dict,
+        progress_callback: Optional[Callable[[float, str], None]] = None,
+    ) -> dict:
+        """Convert an image sequence (EXR/JPG/PNG) to MP4 video."""
+        sequence_files = [str(Path(p)) for p in settings.get("sequence_files", []) if Path(p).exists()]
+        if not sequence_files and Path(input_path).exists():
+            sequence_files = [str(Path(input_path))]
+        sequence_files = sorted(set(sequence_files))
+        if not sequence_files:
+            return {"success": False, "output_path": None, "error": "No valid sequence files found"}
+
+        output_dir = settings.get("output_path") or str(Path(sequence_files[0]).parent)
+        try:
+            Path(output_dir).mkdir(parents=True, exist_ok=True)
+        except Exception as e:
+            return {"success": False, "output_path": None, "error": f"Invalid output path: {e}"}
+
+        sequence_name = settings.get("sequence_name") or Path(sequence_files[0]).stem
+        suffix_text = settings.get("suffix", "").strip() or "_video"
+        suffix = suffix_text if suffix_text.startswith("_") else f"_{suffix_text}"
+        output_path = str(Path(output_dir) / f"{sequence_name}{suffix}.mp4")
+
+        ffmpeg_bin = settings.get("ffmpeg_path") or self.ffmpeg_path or "ffmpeg"
+        fps = float(settings.get("sequence_video_fps", 24) or 24)
+        if fps <= 0:
+            fps = 24.0
+
+        codec_name = settings.get("sequence_video_codec", "H.264 (libx264)")
+        codec = "libx265" if "265" in codec_name else "libx264"
+        preset = settings.get("sequence_video_preset", "medium")
+        crf = int(settings.get("sequence_video_crf", 18))
+
+        process_with_oiio = self._should_process_sequence_with_oiio(sequence_files, settings)
+        if process_with_oiio:
+            if not self._ensure_oiio(settings):
+                return {
+                    "success": False,
+                    "output_path": None,
+                    "error": "OpenImageIO not available for sequence color conversion",
+                }
+            ocio_error = self._ensure_ocio_config(settings)
+            if ocio_error:
+                return {"success": False, "output_path": None, "error": ocio_error}
+
+        temp_dir = Path(tempfile.mkdtemp(prefix="mc_seq_", dir="/tmp"))
+        start_time = time.time()
+        try:
+            source_ext = Path(sequence_files[0]).suffix.lower()
+            prepared_ext = ".png" if process_with_oiio else source_ext
+            prep_span = 60.0 if process_with_oiio else 20.0
+
+            for index, frame_path in enumerate(sequence_files, start=1):
+                prepared_path = temp_dir / f"frame_{index:06d}{prepared_ext}"
+                if process_with_oiio:
+                    prep_error = self._prepare_frame_for_video(frame_path, str(prepared_path), settings)
+                    if prep_error:
+                        return {"success": False, "output_path": None, "error": prep_error}
+                else:
+                    try:
+                        os.symlink(Path(frame_path).resolve(), prepared_path)
+                    except Exception:
+                        try:
+                            shutil.copy2(frame_path, prepared_path)
+                        except Exception as e:
+                            return {"success": False, "output_path": None, "error": f"Failed to prepare frame: {e}"}
+
+                if progress_callback:
+                    progress = min(prep_span, (index / len(sequence_files)) * prep_span)
+                    progress_callback(progress, f"Preparing frames: {index}/{len(sequence_files)}")
+
+            input_pattern = str(temp_dir / f"frame_%06d{prepared_ext}")
+            cmd = [
+                ffmpeg_bin,
+                "-y",
+                "-framerate",
+                f"{fps:g}",
+                "-start_number",
+                "1",
+                "-i",
+                input_pattern,
+                "-an",
+                "-c:v",
+                codec,
+                "-preset",
+                preset,
+                "-crf",
+                str(crf),
+                "-pix_fmt",
+                "yuv420p",
+                "-movflags",
+                "+faststart",
+                output_path,
+            ]
+            if codec == "libx265":
+                cmd.extend(["-tag:v", "hvc1"])
+
+            duration = max(0.001, len(sequence_files) / fps)
+            encode_base = 70.0 if process_with_oiio else 25.0
+            encode_span = 29.0 if process_with_oiio else 74.0
+
+            if progress_callback:
+                progress_callback(encode_base, "Encoding video...")
+
+            process = subprocess.Popen(
+                cmd,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                universal_newlines=True,
+                bufsize=1,
+            )
+
+            stderr_output = []
+            for line in process.stderr:
+                stderr_output.append(line)
+                t = self._parse_ffmpeg_time(line)
+                if t is None:
+                    continue
+                encode_progress = min(99.5, (t / duration) * 100.0)
+                mapped = min(99.5, encode_base + (encode_progress / 100.0) * encode_span)
+                if progress_callback:
+                    progress_callback(mapped, f"Encoding video: {encode_progress:.1f}%")
+
+            process.wait()
+            if process.returncode != 0:
+                return {
+                    "success": False,
+                    "output_path": None,
+                    "error": "".join(stderr_output[-12:]) or "FFmpeg failed to encode video",
+                }
+
+            elapsed = time.time() - start_time
+            elapsed_str = self._format_time(elapsed)
+            if progress_callback:
+                progress_callback(100, f"✓ Complete! Time: {elapsed_str}")
+            return {
+                "success": True,
+                "output_path": output_path,
+                "error": None,
+                "elapsed_time": elapsed,
+                "elapsed_str": elapsed_str,
+            }
+        except Exception as e:
+            logger.exception("Sequence-to-video conversion failed")
+            return {"success": False, "output_path": None, "error": str(e)}
+        finally:
+            shutil.rmtree(temp_dir, ignore_errors=True)
     
     def convert(self, input_path: str, settings: dict,
                 progress_callback: Optional[Callable[[float, str], None]] = None) -> dict:
@@ -446,6 +795,9 @@ class ImageConverter:
         Returns:
             dict with 'success', 'output_path', 'error' keys
         """
+        if settings.get("image_output_mode") == "Video (Sequence -> MP4)":
+            return self.convert_sequence_to_video(input_path, settings, progress_callback)
+
         if not self._ensure_oiio(settings):
             return {
                 "success": False,
@@ -569,6 +921,17 @@ class ImageConverter:
                 err = out_buf.geterror() or "Failed to write output"
                 logger.error("OIIO write error for %s: %s", output_path, err)
                 return {"success": False, "output_path": None, "error": err}
+
+            if out_format == "png" and settings.get("png_hdr_tagging"):
+                if progress_callback:
+                    progress_callback(90, "Applying PNG HDR tags...")
+                tag_error = self._tag_png_hdr(output_path, settings)
+                if tag_error:
+                    return {
+                        "success": False,
+                        "output_path": None,
+                        "error": f"PNG HDR tagging failed: {tag_error}",
+                    }
             
             # Calculate elapsed time
             total_elapsed = time.time() - start_time

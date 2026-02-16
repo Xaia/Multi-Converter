@@ -54,6 +54,12 @@ class VideoConverter:
         "MOV": "mov",
         "AVI": "avi",
     }
+
+    SEQUENCE_FORMATS = {
+        "JPEG": {"ext": "jpg", "codec": "mjpeg"},
+        "PNG": {"ext": "png", "codec": "png"},
+        "EXR": {"ext": "exr", "codec": "exr"},
+    }
     
     RESOLUTIONS = {
         "4K (3840x2160)": (3840, 2160),
@@ -254,6 +260,176 @@ class VideoConverter:
         cmd.append(output_path)
         
         return cmd
+
+    def build_sequence_command(self, input_path: str, output_pattern: str, settings: dict) -> list:
+        """Build FFmpeg command for video-to-image-sequence extraction."""
+        cmd = [self.ffmpeg_path, "-y"]
+
+        range_mode = settings.get("sequence_range_mode", "Full Clip")
+        start_time = float(settings.get("sequence_start_time", 0.0))
+        end_time = float(settings.get("sequence_end_time", 0.0))
+        if range_mode == "Time Range (seconds)" and start_time > 0:
+            cmd.extend(["-ss", f"{start_time:.3f}"])
+
+        cmd.extend(["-i", input_path])
+
+        if range_mode == "Time Range (seconds)" and end_time > start_time:
+            duration = max(0.001, end_time - start_time)
+            cmd.extend(["-t", f"{duration:.3f}"])
+
+        filters = []
+
+        resolution = settings.get("resolution", "Original")
+        if resolution != "Original" and resolution in self.RESOLUTIONS:
+            width, height = self.RESOLUTIONS[resolution]
+            filters.append(
+                f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
+                f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2"
+            )
+
+        if filters:
+            cmd.extend(["-vf", ",".join(filters)])
+
+        fps = settings.get("fps", "Original")
+        if fps != "Original":
+            cmd.extend(["-r", fps])
+
+        sequence_format = settings.get("sequence_format", "PNG")
+        format_info = self.SEQUENCE_FORMATS.get(sequence_format, self.SEQUENCE_FORMATS["PNG"])
+        start_number = int(
+            settings.get(
+                "sequence_start_frame",
+                settings.get("sequence_start_number", 1001),
+            )
+        )
+        frame_limit = int(settings.get("_sequence_frame_limit", 0) or 0)
+
+        cmd.extend(["-start_number", str(start_number), "-an", "-vsync", "0", "-c:v", format_info["codec"]])
+        if frame_limit > 0:
+            cmd.extend(["-frames:v", str(frame_limit)])
+
+        if sequence_format == "JPEG":
+            # FFmpeg JPEG quality scale: lower is better.
+            cmd.extend(["-q:v", "2"])
+        elif sequence_format == "EXR":
+            cmd.extend(["-pix_fmt", "gbrpf32le"])
+            colorspace = settings.get("sequence_colorspace", "ACEScg").replace(" (No Conversion)", "")
+            if colorspace and not colorspace.startswith("Raw"):
+                cmd.extend(["-metadata", f"oiio:ColorSpace={colorspace}"])
+
+        cmd.append(output_pattern)
+        return cmd
+
+    @staticmethod
+    def _parse_rate(value: str) -> float:
+        """Parse a float or rational fps value from ffprobe."""
+        if not value:
+            return 0.0
+        try:
+            if "/" in value:
+                num, den = value.split("/", 1)
+                den_v = float(den)
+                if den_v == 0:
+                    return 0.0
+                return float(num) / den_v
+            return float(value)
+        except Exception:
+            return 0.0
+
+    def _resolve_output_fps(self, settings: dict, media_info: dict) -> float:
+        """Resolve sequence output fps from settings/source metadata."""
+        selected_fps = settings.get("fps", "Original")
+        if selected_fps != "Original":
+            try:
+                fps_value = float(selected_fps)
+                if fps_value > 0:
+                    return fps_value
+            except Exception:
+                pass
+
+        for stream in media_info.get("streams", []):
+            if stream.get("codec_type") != "video":
+                continue
+            fps_value = self._parse_rate(stream.get("avg_frame_rate", ""))
+            if fps_value <= 0:
+                fps_value = self._parse_rate(stream.get("r_frame_rate", ""))
+            if fps_value > 0:
+                return fps_value
+        return 24.0
+
+    def _run_ffmpeg_command(
+        self,
+        cmd: list,
+        duration: float,
+        progress_callback: Optional[Callable[[float, str], None]] = None,
+        start_message: str = "Starting conversion...",
+    ) -> dict:
+        """Run FFmpeg and parse stderr progress output."""
+        ffmpeg_cmd = cmd.copy()
+        ffmpeg_cmd.insert(1, "-stats")
+
+        if progress_callback:
+            progress_callback(0, start_message)
+
+        start_time = time.time()
+        stderr_output = []
+
+        try:
+            process = subprocess.Popen(
+                ffmpeg_cmd,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                universal_newlines=True,
+                bufsize=1,
+            )
+
+            for line in process.stderr:
+                stderr_output.append(line)
+                if "time=" not in line or duration <= 0:
+                    continue
+
+                try:
+                    time_str = line.split("time=")[1].split()[0]
+                    parts = time_str.split(":")
+                    if len(parts) != 3:
+                        continue
+                    current_video_time = (
+                        float(parts[0]) * 3600 + float(parts[1]) * 60 + float(parts[2])
+                    )
+                    progress = min(99.9, (current_video_time / duration) * 100)
+                    elapsed = max(0.001, time.time() - start_time)
+                    speed = current_video_time / elapsed
+                    if speed > 0 and current_video_time > 0:
+                        eta_seconds = (duration - current_video_time) / speed
+                        status = (
+                            f"Converting: {progress:.1f}% | ETA: {self._format_time(eta_seconds)} | "
+                            f"Elapsed: {self._format_time(elapsed)}"
+                        )
+                    else:
+                        status = f"Converting: {progress:.1f}%"
+                    if progress_callback:
+                        progress_callback(progress, status)
+                except (IndexError, ValueError):
+                    continue
+
+            process.wait()
+            total_elapsed = time.time() - start_time
+            elapsed_str = self._format_time(total_elapsed)
+
+            if process.returncode == 0:
+                if progress_callback:
+                    progress_callback(100, f"✓ Complete! Time: {elapsed_str}")
+                return {
+                    "success": True,
+                    "error": None,
+                    "elapsed_time": total_elapsed,
+                    "elapsed_str": elapsed_str,
+                }
+
+            error_msg = "".join(stderr_output[-10:]) or "FFmpeg failed"
+            return {"success": False, "error": error_msg, "elapsed_time": total_elapsed, "elapsed_str": elapsed_str}
+        except Exception as e:
+            return {"success": False, "error": str(e), "elapsed_time": 0.0, "elapsed_str": "0s"}
     
     def _format_time(self, seconds: float) -> str:
         """Format seconds into human-readable time string."""
@@ -271,123 +447,115 @@ class VideoConverter:
         else:
             return f"{secs}s"
     
-    def convert(self, input_path: str, settings: dict, 
-                progress_callback: Optional[Callable[[float, str], None]] = None) -> dict:
-        """
-        Convert a video file.
-        
-        Args:
-            input_path: Path to input video
-            settings: Conversion settings dict
-            progress_callback: Callback(progress: 0-100, status: str)
-        
-        Returns:
-            dict with 'success', 'output_path', 'error' keys
-        """
-        # Build output path
+    def convert_to_video_file(
+        self, input_path: str, settings: dict,
+        progress_callback: Optional[Callable[[float, str], None]] = None
+    ) -> dict:
+        """Convert a video file to another video container/codec."""
         input_file = Path(input_path)
         output_dir = settings.get("output_path") or str(input_file.parent)
+        Path(output_dir).mkdir(parents=True, exist_ok=True)
+
         suffix = settings.get("suffix", "_converted")
         container = self.CONTAINERS.get(settings.get("container", "MP4"), "mp4")
-        
         output_name = f"{input_file.stem}{suffix}.{container}"
         output_path = os.path.join(output_dir, output_name)
-        
-        # Get duration for progress
+
         media_info = self.get_media_info(input_path)
-        duration = 0
         try:
             duration = float(media_info.get("format", {}).get("duration", 0))
         except (ValueError, TypeError):
             duration = 0
-        
-        # Build command
+
         cmd = self.build_ffmpeg_command(input_path, output_path, settings)
-        
-        # Add progress stats flag for better parsing
-        cmd.insert(1, "-stats")
-        
-        if progress_callback:
-            progress_callback(0, f"Starting conversion: {input_file.name}")
-        
-        # Track timing
-        start_time = time.time()
-        last_progress_time = start_time
-        last_video_time = 0.0
-        
+        result = self._run_ffmpeg_command(
+            cmd,
+            duration,
+            progress_callback=progress_callback,
+            start_message=f"Starting conversion: {input_file.name}",
+        )
+
+        if result.get("success"):
+            result["output_path"] = output_path
+        else:
+            result["output_path"] = None
+        return result
+
+    def convert_to_image_sequence(
+        self, input_path: str, settings: dict,
+        progress_callback: Optional[Callable[[float, str], None]] = None
+    ) -> dict:
+        """Convert a video file to an image sequence."""
+        input_file = Path(input_path)
+        output_dir = settings.get("output_path") or str(input_file.parent)
+        Path(output_dir).mkdir(parents=True, exist_ok=True)
+
+        sequence_format = settings.get("sequence_format", "PNG")
+        format_info = self.SEQUENCE_FORMATS.get(sequence_format, self.SEQUENCE_FORMATS["PNG"])
+        suffix = settings.get("suffix", "_frames")
+        sequence_prefix = f"{input_file.stem}{suffix}"
+        output_pattern = os.path.join(output_dir, f"{sequence_prefix}.%04d.{format_info['ext']}")
+
+        media_info = self.get_media_info(input_path)
         try:
-            # Run with progress parsing - use PIPE for stderr only
-            process = subprocess.Popen(
-                cmd,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
-                universal_newlines=True,
-                bufsize=1  # Line buffered
+            duration = float(media_info.get("format", {}).get("duration", 0))
+        except (ValueError, TypeError):
+            duration = 0
+
+        range_mode = settings.get("sequence_range_mode", "Full Clip")
+        if range_mode == "Time Range (seconds)":
+            start_time = float(settings.get("sequence_start_time", 0.0))
+            end_time = float(settings.get("sequence_end_time", 0.0))
+            if end_time > start_time:
+                duration = end_time - start_time
+
+        output_fps = self._resolve_output_fps(settings, media_info)
+        frame_limit = 0
+        if output_fps > 0 and duration > 0:
+            frame_limit = max(1, int(round(duration * output_fps)))
+            duration = frame_limit / output_fps
+        elif output_fps > 0:
+            start_number = int(
+                settings.get(
+                    "sequence_start_frame",
+                    settings.get("sequence_start_number", 1001),
+                )
             )
-            
-            stderr_output = []
-            for line in process.stderr:
-                stderr_output.append(line)
-                
-                # Parse progress from FFmpeg output
-                if "time=" in line and duration > 0:
-                    try:
-                        time_str = line.split("time=")[1].split()[0]
-                        parts = time_str.split(":")
-                        if len(parts) == 3:
-                            current_video_time = float(parts[0]) * 3600 + float(parts[1]) * 60 + float(parts[2])
-                            progress = min(99.9, (current_video_time / duration) * 100)
-                            
-                            # Calculate time remaining
-                            current_real_time = time.time()
-                            elapsed = current_real_time - start_time
-                            
-                            # Calculate encoding speed and ETA
-                            if current_video_time > 0 and elapsed > 0.5:
-                                # Encoding speed (how much video time per real second)
-                                speed = current_video_time / elapsed
-                                remaining_video = duration - current_video_time
-                                
-                                if speed > 0:
-                                    eta_seconds = remaining_video / speed
-                                    eta_str = self._format_time(eta_seconds)
-                                    elapsed_str = self._format_time(elapsed)
-                                    status = f"Converting: {progress:.1f}% | ETA: {eta_str} | Elapsed: {elapsed_str}"
-                                else:
-                                    status = f"Converting: {progress:.1f}%"
-                            else:
-                                status = f"Converting: {progress:.1f}%"
-                            
-                            if progress_callback:
-                                progress_callback(progress, status)
-                            
-                            last_video_time = current_video_time
-                            last_progress_time = current_real_time
-                    except (IndexError, ValueError):
-                        pass
-            
-            process.wait()
-            
-            # Calculate total elapsed time
-            total_elapsed = time.time() - start_time
-            elapsed_str = self._format_time(total_elapsed)
-            
-            if process.returncode == 0:
-                if progress_callback:
-                    progress_callback(100, f"✓ Complete! Time: {elapsed_str}")
-                return {
-                    "success": True, 
-                    "output_path": output_path, 
-                    "error": None,
-                    "elapsed_time": total_elapsed,
-                    "elapsed_str": elapsed_str
-                }
-            else:
-                error_msg = "".join(stderr_output[-10:])  # Last 10 lines
-                return {"success": False, "output_path": None, "error": error_msg}
-                
-        except Exception as e:
-            return {"success": False, "output_path": None, "error": str(e)}
+            end_number = int(settings.get("sequence_end_frame", start_number))
+            if end_number < start_number:
+                end_number = start_number
+            frame_limit = end_number - start_number + 1
+            duration = frame_limit / output_fps
+
+        cmd_settings = settings.copy()
+        if frame_limit > 0:
+            cmd_settings["_sequence_frame_limit"] = frame_limit
+
+        cmd = self.build_sequence_command(input_path, output_pattern, cmd_settings)
+        result = self._run_ffmpeg_command(
+            cmd,
+            duration,
+            progress_callback=progress_callback,
+            start_message=f"Extracting sequence: {input_file.name}",
+        )
+
+        if result.get("success"):
+            result["output_path"] = output_pattern
+            result["output_dir"] = output_dir
+        else:
+            result["output_path"] = None
+        return result
+
+    def convert(self, input_path: str, settings: dict,
+                progress_callback: Optional[Callable[[float, str], None]] = None) -> dict:
+        """
+        Convert a video file.
+
+        Supports both regular video output and image-sequence output.
+        """
+        if settings.get("output_mode") == "Image Sequence":
+            return self.convert_to_image_sequence(input_path, settings, progress_callback)
+        return self.convert_to_video_file(input_path, settings, progress_callback)
     
     def get_available_hw_encoders(self) -> list:
         """Check which hardware encoders are available and working."""

@@ -3,15 +3,20 @@ Multi-Converter - Main Window
 """
 import json
 import os
+import re
+import shutil
+import subprocess
+import importlib
+import sys
 import time
 from pathlib import Path
 
 from PyQt6.QtWidgets import (
     QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, 
-    QTabWidget, QStatusBar, QSplitter,
+    QTabWidget, QStatusBar, QSplitter, QMenuBar,
     QFrame, QLabel, QPushButton, QProgressBar,
     QInputDialog, QMessageBox, QFileDialog, QApplication,
-    QDialog, QDialogButtonBox, QLineEdit
+    QDialog, QDialogButtonBox, QLineEdit, QFormLayout, QScrollArea
 )
 from PyQt6.QtCore import Qt, QTimer, pyqtSignal, QObject
 from PyQt6.QtGui import QAction, QMouseEvent
@@ -147,6 +152,8 @@ class MainWindow(QMainWindow):
     # Presets directory
     PRESETS_DIR = Path.home() / ".config" / "multi-converter" / "presets"
     SETTINGS_FILE = Path.home() / ".config" / "multi-converter" / "settings.json"
+    IMAGE_EXTENSIONS = {".exr", ".jpg", ".jpeg", ".png", ".tiff", ".tif"}
+    VIDEO_EXTENSIONS = {".mp4", ".mov", ".avi", ".mkv", ".webm"}
     
     def __init__(self):
         super().__init__()
@@ -167,6 +174,7 @@ class MainWindow(QMainWindow):
         self._logger = get_logger(__name__)
         self._detector = ColorSpaceDetector()
         self.app_settings = self._load_settings()
+        self._media_probe_cache = {}
         
         # Ensure presets directory exists
         self.PRESETS_DIR.mkdir(parents=True, exist_ok=True)
@@ -328,6 +336,16 @@ class MainWindow(QMainWindow):
         # Connect Add Files button from drop area
         self.drop_area.add_files_btn.clicked.connect(self.open_files)
         self.drop_area.set_colorspace_detector(self._detect_colorspace_for_file)
+        self.drop_area.files_changed.connect(self._on_input_files_changed)
+        self.tab_widget.currentChanged.connect(self._on_tab_changed)
+        self.video_panel.video_output_mode_combo.currentTextChanged.connect(self._refresh_video_sequence_frame_defaults)
+        self.video_panel.fps_combo.currentTextChanged.connect(self._refresh_video_sequence_frame_defaults)
+        self.video_panel.sequence_range_mode_combo.currentTextChanged.connect(self._refresh_video_sequence_frame_defaults)
+        self.video_panel.sequence_start_time_spin.valueChanged.connect(self._refresh_video_sequence_frame_defaults)
+        self.video_panel.sequence_end_time_spin.valueChanged.connect(self._refresh_video_sequence_frame_defaults)
+        self.video_panel.sequence_start_frame_spin.valueChanged.connect(self._refresh_video_sequence_frame_defaults)
+        self._apply_tool_paths_from_settings()
+        self._refresh_video_sequence_frame_defaults()
     
     def setup_ui(self):
         """Set up the main UI layout."""
@@ -343,6 +361,27 @@ class MainWindow(QMainWindow):
         # Custom title bar
         self.title_bar = self._create_title_bar()
         outer_layout.addWidget(self.title_bar)
+
+        # Custom in-content menu bar (flipped below MULTICONVER title bar)
+        self.top_menu_bar = QMenuBar()
+        self.top_menu_bar.setNativeMenuBar(False)
+        self.top_menu_bar.setStyleSheet("""
+            QMenuBar {
+                background: transparent;
+                color: #888;
+                border: none;
+                padding: 2px 10px 8px 10px;
+            }
+            QMenuBar::item {
+                padding: 6px 12px;
+                border-radius: 4px;
+            }
+            QMenuBar::item:selected {
+                background: #2a2a2a;
+                color: #fff;
+            }
+        """)
+        outer_layout.addWidget(self.top_menu_bar)
         
         # Content area
         content_widget = QWidget()
@@ -495,7 +534,9 @@ class MainWindow(QMainWindow):
     
     def setup_menubar(self):
         """Set up the menu bar."""
-        menubar = self.menuBar()
+        self.menuBar().hide()
+        menubar = self.top_menu_bar
+        menubar.clear()
         
         # File menu
         file_menu = menubar.addMenu("File")
@@ -586,6 +627,199 @@ class MainWindow(QMainWindow):
         self.convert_btn.setText("Convert")
         self.progress_bar.setVisible(False)
         self.statusbar.showMessage("Conversion stopped by user")
+
+    def _set_conversion_idle(self, message: str):
+        """Return conversion UI controls to idle state with a status message."""
+        self.stop_btn.setEnabled(False)
+        self.convert_btn.setEnabled(True)
+        self.convert_btn.setText("Convert")
+        self.progress_bar.setVisible(False)
+        self.done_label.setVisible(False)
+        self.statusbar.showMessage(message)
+
+    def _group_image_sequences(self, files: list) -> list:
+        """Group input image files into sequence batches."""
+        groups = {}
+        for file_path in files:
+            path = Path(file_path)
+            if path.suffix.lower() not in self.IMAGE_EXTENSIONS:
+                continue
+
+            match = re.match(r"^(.*?)(\d+)$", path.stem)
+            if match:
+                prefix, digits = match.groups()
+                key = (str(path.parent), prefix, path.suffix.lower(), len(digits))
+            else:
+                key = (str(path.parent), path.stem, path.suffix.lower(), None)
+
+            groups.setdefault(key, set()).add(str(path))
+
+        sequence_groups = []
+        for (folder, prefix, ext, padding), grouped_paths in groups.items():
+            resolved_paths = set(grouped_paths)
+
+            # If only one numbered frame was selected, auto-pick matching siblings.
+            if padding is not None and len(grouped_paths) == 1:
+                pattern = re.compile(rf"^{re.escape(prefix)}(\d{{{padding}}}){re.escape(ext)}$", re.IGNORECASE)
+                try:
+                    for filename in os.listdir(folder):
+                        if pattern.match(filename):
+                            resolved_paths.add(str(Path(folder) / filename))
+                except Exception:
+                    pass
+
+            ordered_paths = sorted(
+                resolved_paths,
+                key=lambda p: (
+                    re.sub(r"\d+$", "", Path(p).stem).lower(),
+                    int(re.search(r"(\d+)$", Path(p).stem).group(1)) if re.search(r"(\d+)$", Path(p).stem) else Path(p).stem.lower(),
+                ),
+            )
+
+            if not ordered_paths:
+                continue
+
+            sequence_name = prefix.rstrip("._-") if padding is not None else Path(ordered_paths[0]).stem
+            if not sequence_name:
+                sequence_name = Path(ordered_paths[0]).stem
+
+            sequence_groups.append({"name": sequence_name, "files": ordered_paths})
+
+        sequence_groups.sort(key=lambda g: g["files"][0].lower())
+        return sequence_groups
+
+    def _on_input_files_changed(self, _files: list):
+        """Refresh frame-number defaults when the input selection changes."""
+        self._refresh_video_sequence_frame_defaults()
+
+    def _on_tab_changed(self, _index: int):
+        """Refresh frame-number defaults when switching tabs."""
+        self._refresh_video_sequence_frame_defaults()
+
+    @staticmethod
+    def _parse_ffprobe_rate(rate_value: str) -> float:
+        """Parse ffprobe fps rate values such as '24000/1001' or '24'."""
+        if not rate_value:
+            return 0.0
+        try:
+            if "/" in rate_value:
+                num_str, den_str = rate_value.split("/", 1)
+                num = float(num_str)
+                den = float(den_str)
+                if den == 0:
+                    return 0.0
+                return num / den
+            return float(rate_value)
+        except Exception:
+            return 0.0
+
+    def _get_first_input_video(self) -> str | None:
+        """Return the first selected video file path, if any."""
+        for file_path in self.drop_area.get_files():
+            if Path(file_path).suffix.lower() in self.VIDEO_EXTENSIONS:
+                return file_path
+        return None
+
+    def _get_cached_media_info(self, input_path: str) -> dict:
+        """Fetch media info with a simple per-session cache."""
+        if input_path in self._media_probe_cache:
+            return self._media_probe_cache[input_path]
+        info = self.video_converter.get_media_info(input_path)
+        self._media_probe_cache[input_path] = info
+        return info
+
+    @staticmethod
+    def _extract_video_stream(media_info: dict) -> dict:
+        """Get the first video stream from ffprobe output."""
+        streams = media_info.get("streams", [])
+        for stream in streams:
+            if stream.get("codec_type") == "video":
+                return stream
+        return {}
+
+    def _get_clip_duration_seconds(self, media_info: dict) -> float:
+        """Get clip duration in seconds from ffprobe output."""
+        try:
+            duration = float(media_info.get("format", {}).get("duration", 0) or 0)
+            if duration > 0:
+                return duration
+        except Exception:
+            pass
+
+        stream = self._extract_video_stream(media_info)
+        try:
+            duration = float(stream.get("duration", 0) or 0)
+            if duration > 0:
+                return duration
+        except Exception:
+            pass
+        return 0.0
+
+    def _get_effective_output_fps(self, media_info: dict) -> float:
+        """Resolve fps from panel setting, falling back to source fps."""
+        selected_fps = self.video_panel.fps_combo.currentText()
+        if selected_fps != "Original":
+            try:
+                fps_value = float(selected_fps)
+                if fps_value > 0:
+                    return fps_value
+            except Exception:
+                pass
+
+        stream = self._extract_video_stream(media_info)
+        fps_value = self._parse_ffprobe_rate(stream.get("avg_frame_rate", ""))
+        if fps_value <= 0:
+            fps_value = self._parse_ffprobe_rate(stream.get("r_frame_rate", ""))
+        if fps_value <= 0:
+            fps_value = 24.0
+        return fps_value
+
+    def _refresh_video_sequence_frame_defaults(self, *_):
+        """Keep sequence frame numbering aligned to clip length and fps."""
+        if not hasattr(self, "video_panel"):
+            return
+        if self.video_panel.video_output_mode_combo.currentText() != "Image Sequence":
+            return
+
+        start_frame = max(1, self.video_panel.sequence_start_frame_spin.value())
+        if start_frame != self.video_panel.sequence_start_frame_spin.value():
+            self.video_panel.sequence_start_frame_spin.blockSignals(True)
+            self.video_panel.sequence_start_frame_spin.setValue(start_frame)
+            self.video_panel.sequence_start_frame_spin.blockSignals(False)
+
+        first_video = self._get_first_input_video()
+        if not first_video:
+            self.video_panel.sequence_end_frame_spin.setValue(start_frame)
+            return
+
+        media_info = self._get_cached_media_info(first_video)
+        if media_info.get("error"):
+            self.video_panel.sequence_end_frame_spin.setValue(start_frame)
+            return
+
+        duration = self._get_clip_duration_seconds(media_info)
+        if duration <= 0:
+            self.video_panel.sequence_end_frame_spin.setValue(start_frame)
+            return
+
+        clip_duration = duration
+        if self.video_panel.sequence_range_mode_combo.currentText() == "Time Range (seconds)":
+            start_time = self.video_panel.sequence_start_time_spin.value()
+            end_time = self.video_panel.sequence_end_time_spin.value()
+            if end_time <= start_time:
+                clip_duration = 0.0
+            else:
+                max_available = max(0.0, duration - max(0.0, start_time))
+                clip_duration = min(end_time - start_time, max_available)
+
+        fps_value = self._get_effective_output_fps(media_info)
+        frame_count = max(1, int(round(max(0.0, clip_duration) * fps_value)))
+        end_frame = start_frame + frame_count - 1
+        end_frame = min(end_frame, self.video_panel.sequence_end_frame_spin.maximum())
+
+        self.video_panel.sequence_end_frame_spin.blockSignals(True)
+        self.video_panel.sequence_end_frame_spin.setValue(end_frame)
+        self.video_panel.sequence_end_frame_spin.blockSignals(False)
     
     def start_conversion(self):
         """Start the conversion process."""
@@ -607,6 +841,7 @@ class MainWindow(QMainWindow):
         
         # Get settings from active tab
         current_tab = self.tab_widget.currentIndex()
+        tool_paths = self.app_settings.get("tool_paths", {})
         if current_tab == 0:
             settings = self.video_panel.get_settings()
             job_type = JobType.VIDEO
@@ -614,15 +849,41 @@ class MainWindow(QMainWindow):
             settings = self.image_panel.get_settings()
             settings["color_detection"] = self.app_settings.get("color_detection", {})
             settings["colorspace_overrides"] = self.drop_area.get_colorspace_overrides()
+            if not settings.get("oiio_python_path"):
+                settings["oiio_python_path"] = tool_paths.get("oiio_python_path", "")
+            if settings.get("ocio_config") != "Custom..." and tool_paths.get("ocio_config_path"):
+                settings["ocio_config"] = "Custom..."
+                settings["ocio_config_path"] = tool_paths.get("ocio_config_path", "")
+            settings["ffmpeg_path"] = tool_paths.get("ffmpeg_path") or self.video_converter.ffmpeg_path
             job_type = JobType.IMAGE
         
         # Clear previous jobs and add new ones
         self.job_queue.clear_all()
-        self.job_queue.add_jobs(files, job_type, settings)
+        if (
+            current_tab == 1
+            and settings.get("image_output_mode") == "Video (Sequence -> MP4)"
+        ):
+            sequence_groups = self._group_image_sequences(files)
+            if not sequence_groups:
+                self._set_conversion_idle("No image sequences found in selection")
+                return
+
+            for group in sequence_groups:
+                group_settings = settings.copy()
+                group_settings["sequence_files"] = group["files"]
+                group_settings["sequence_name"] = group["name"]
+                self.job_queue.add_job(group["files"][0], job_type, group_settings)
+
+            target_count = len(sequence_groups)
+            target_label = "sequence(s)"
+        else:
+            self.job_queue.add_jobs(files, job_type, settings)
+            target_count = len(files)
+            target_label = "file(s)"
         
         # Start processing
         self.job_queue.start()
-        self.statusbar.showMessage(f"Converting {len(files)} file(s)...")
+        self.statusbar.showMessage(f"Converting {target_count} {target_label}...")
     
     def _emit_progress(self, job):
         """Emit progress signal (called from worker thread)."""
@@ -702,12 +963,28 @@ class MainWindow(QMainWindow):
 
     def _load_settings(self) -> dict:
         """Load application settings from disk."""
-        defaults = {"color_detection": DEFAULT_COLOR_DETECTION_SETTINGS}
+        defaults = {
+            "color_detection": DEFAULT_COLOR_DETECTION_SETTINGS,
+            "tool_paths": {
+                "ffmpeg_path": "",
+                "ffprobe_path": "",
+                "ocio_config_path": "",
+                "oiio_python_path": "",
+            },
+        }
         try:
             if self.SETTINGS_FILE.exists():
                 with open(self.SETTINGS_FILE, "r") as f:
                     data = json.load(f)
                 defaults.update(data)
+                defaults["color_detection"] = {
+                    **DEFAULT_COLOR_DETECTION_SETTINGS,
+                    **data.get("color_detection", {}),
+                }
+                defaults["tool_paths"] = {
+                    **defaults["tool_paths"],
+                    **data.get("tool_paths", {}),
+                }
         except Exception as e:
             self._logger.error("Failed to load settings: %s", e)
         return defaults
@@ -721,6 +998,33 @@ class MainWindow(QMainWindow):
         except Exception as e:
             self._logger.error("Failed to save settings: %s", e)
 
+    def _apply_tool_paths_from_settings(self):
+        """Apply configured FFmpeg/OCIO/OIIO paths to converter instances."""
+        tool_paths = self.app_settings.get("tool_paths", {})
+        self._media_probe_cache.clear()
+
+        ffmpeg_path = tool_paths.get("ffmpeg_path", "").strip()
+        ffprobe_path = tool_paths.get("ffprobe_path", "").strip()
+        self.video_converter.ffmpeg_path = ffmpeg_path or "ffmpeg"
+        self.image_converter.ffmpeg_path = ffmpeg_path or "ffmpeg"
+
+        if ffprobe_path:
+            self.video_converter.ffprobe_path = ffprobe_path
+        elif ffmpeg_path:
+            ffmpeg_candidate = Path(ffmpeg_path)
+            sibling_name = "ffprobe.exe" if ffmpeg_candidate.name.lower().endswith(".exe") else "ffprobe"
+            sibling = ffmpeg_candidate.with_name(sibling_name)
+            self.video_converter.ffprobe_path = str(sibling) if sibling.exists() else "ffprobe"
+        else:
+            self.video_converter.ffprobe_path = "ffprobe"
+
+        ocio_config_path = tool_paths.get("ocio_config_path", "").strip()
+        if ocio_config_path and Path(ocio_config_path).exists():
+            os.environ["OCIO"] = ocio_config_path
+            self.image_converter._init_ocio()
+
+        self._refresh_video_sequence_frame_defaults()
+
     def _detect_colorspace_for_file(self, path: str):
         """Detect colorspace for a file for list indicator."""
         ext = Path(path).suffix.lower()
@@ -731,9 +1035,16 @@ class MainWindow(QMainWindow):
 
     def open_settings(self):
         """Open the settings dialog."""
-        dialog = SettingsDialog(self.app_settings.get("color_detection", {}), self)
+        dialog = SettingsDialog(
+            color_settings=self.app_settings.get("color_detection", {}),
+            tool_paths=self.app_settings.get("tool_paths", {}),
+            parent=self,
+        )
         if dialog.exec() == QDialog.DialogCode.Accepted:
-            self.app_settings["color_detection"] = dialog.get_settings()
+            updated = dialog.get_settings()
+            self.app_settings["color_detection"] = updated.get("color_detection", {})
+            self.app_settings["tool_paths"] = updated.get("tool_paths", {})
+            self._apply_tool_paths_from_settings()
             self._save_settings()
             self.drop_area.refresh_colorspace_indicators()
             self.statusbar.showMessage("Settings saved")
@@ -814,6 +1125,8 @@ class MainWindow(QMainWindow):
     def _apply_video_settings(self, settings: dict):
         """Apply video settings from a preset."""
         panel = self.video_panel
+        if "output_mode" in settings:
+            panel.video_output_mode_combo.setCurrentText(settings["output_mode"])
         if "container" in settings:
             panel.container_combo.setCurrentText(settings["container"])
         if "codec" in settings:
@@ -834,10 +1147,31 @@ class MainWindow(QMainWindow):
             panel.fps_combo.setCurrentText(settings["fps"])
         if "hw_accel" in settings:
             panel.hw_accel_combo.setCurrentText(settings["hw_accel"])
+        if "sequence_format" in settings:
+            panel.sequence_format_combo.setCurrentText(settings["sequence_format"])
+        if "sequence_colorspace" in settings:
+            panel.sequence_colorspace_combo.setCurrentText(settings["sequence_colorspace"])
+        if "sequence_range_mode" in settings:
+            panel.sequence_range_mode_combo.setCurrentText(settings["sequence_range_mode"])
+        if "sequence_start_frame" in settings:
+            panel.sequence_start_frame_spin.setValue(int(settings["sequence_start_frame"]))
+        if "sequence_end_frame" in settings:
+            panel.sequence_end_frame_spin.setValue(int(settings["sequence_end_frame"]))
+        if "sequence_start_time" in settings:
+            panel.sequence_start_time_spin.setValue(float(settings["sequence_start_time"]))
+        if "sequence_end_time" in settings:
+            panel.sequence_end_time_spin.setValue(float(settings["sequence_end_time"]))
+        if "sequence_start_number" in settings and "sequence_start_frame" not in settings:
+            panel.sequence_start_frame_spin.setValue(int(settings["sequence_start_number"]))
+        if "suffix" in settings:
+            panel.suffix_edit.setText(settings["suffix"])
+        self._refresh_video_sequence_frame_defaults()
     
     def _apply_image_settings(self, settings: dict):
         """Apply image settings from a preset."""
         panel = self.image_panel
+        if "image_output_mode" in settings and hasattr(panel, "image_output_mode_combo"):
+            panel.image_output_mode_combo.setCurrentText(settings["image_output_mode"])
         if "format" in settings:
             panel.image_format_combo.setCurrentText(settings["format"])
         if "bit_depth" in settings:
@@ -856,11 +1190,25 @@ class MainWindow(QMainWindow):
                 panel.ocio_config_combo.setCurrentText("Custom...")
         if "oiio_python_path" in settings and hasattr(panel, "oiio_python_path"):
             panel.oiio_python_path.setText(settings["oiio_python_path"])
+        if "sequence_video_fps" in settings and hasattr(panel, "sequence_video_fps_combo"):
+            panel.sequence_video_fps_combo.setCurrentText(str(settings["sequence_video_fps"]))
+        if "sequence_video_codec" in settings and hasattr(panel, "sequence_video_codec_combo"):
+            panel.sequence_video_codec_combo.setCurrentText(settings["sequence_video_codec"])
+        if "sequence_video_preset" in settings and hasattr(panel, "sequence_video_preset_combo"):
+            panel.sequence_video_preset_combo.setCurrentText(settings["sequence_video_preset"])
+        if "sequence_video_crf" in settings and hasattr(panel, "sequence_video_crf_slider"):
+            panel.sequence_video_crf_slider.setValue(int(settings["sequence_video_crf"]))
+        if "png_hdr_tagging" in settings and hasattr(panel, "png_hdr_check"):
+            panel.png_hdr_check.setChecked(bool(settings["png_hdr_tagging"]))
+        if "png_hdr_preset" in settings and hasattr(panel, "png_hdr_preset_combo"):
+            panel.png_hdr_preset_combo.setCurrentText(settings["png_hdr_preset"])
+        if "png_strip_conflicts" in settings and hasattr(panel, "png_strip_conflicts_check"):
+            panel.png_strip_conflicts_check.setChecked(bool(settings["png_strip_conflicts"]))
     
     def _refresh_presets_menu(self):
         """Refresh the presets menu with saved presets."""
         # Find presets menu
-        menubar = self.menuBar()
+        menubar = self.top_menu_bar if hasattr(self, "top_menu_bar") else self.menuBar()
         for action in menubar.actions():
             if action.text() == "Presets":
                 presets_menu = action.menu()
@@ -887,6 +1235,8 @@ class MainWindow(QMainWindow):
             ("YouTube 4K", {"container": "MP4", "codec": "H.264 (libx264)", "audio_codec": "AAC", "resolution": "4K (3840x2160)", "crf": 18, "preset": "slow"}),
             ("Web VP9", {"container": "WebM", "codec": "VP9", "audio_codec": "Opus", "crf": 30, "resolution": "Original"}),
             ("High Quality Archive", {"container": "MKV", "codec": "H.265 (libx265)", "audio_codec": "Copy", "crf": 18, "preset": "slow"}),
+            ("MOV -> EXR (ACEScg)", {"output_mode": "Image Sequence", "sequence_format": "EXR", "sequence_colorspace": "ACEScg", "sequence_range_mode": "Full Clip", "suffix": "_acescg"}),
+            ("MP4 -> EXR (ACEScg)", {"output_mode": "Image Sequence", "sequence_format": "EXR", "sequence_colorspace": "ACEScg", "sequence_range_mode": "Full Clip", "suffix": "_acescg"}),
         ]
         for name, settings in presets:
             action = menu.addAction(name)
@@ -895,9 +1245,7 @@ class MainWindow(QMainWindow):
     def _add_builtin_image_presets(self, menu):
         """Add built-in image presets to menu."""
         presets = [
-            ("JPG → ACES EXR", {"format": "EXR", "input_colorspace": "sRGB - Texture", "output_colorspace": "ACEScg", "bit_depth": "16-bit Half Float"}),
-            ("EXR → sRGB JPG", {"format": "JPEG", "input_colorspace": "ACEScg", "output_colorspace": "sRGB - Display"}),
-            ("TIFF → ACES EXR", {"format": "EXR", "input_colorspace": "sRGB - Texture", "output_colorspace": "ACEScg", "bit_depth": "16-bit Half Float"}),
+            ("EXR (ACEScg) -> JPG", {"format": "JPEG", "input_colorspace": "ACEScg", "output_colorspace": "sRGB - Display", "bit_depth": "8-bit"}),
         ]
         for name, settings in presets:
             action = menu.addAction(name)
@@ -928,98 +1276,450 @@ class MainWindow(QMainWindow):
 class SettingsDialog(QDialog):
     """Application settings dialog."""
 
-    def __init__(self, color_settings: dict, parent=None):
+    def __init__(self, color_settings: dict, tool_paths: dict, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Settings")
-        self.setMinimumWidth(520)
-        self._settings = color_settings.copy()
+        self.setMinimumSize(900, 740)
+        self._color_settings = color_settings.copy()
+        self._tool_paths = tool_paths.copy()
+        self._build_ui()
+        self.update_tool_statuses()
 
-        layout = QVBoxLayout(self)
+    def _build_ui(self):
+        self.setStyleSheet("""
+            QDialog {
+                background: #141414;
+                color: #d6d6d6;
+            }
+            QFrame {
+                background: transparent;
+                border: none;
+            }
+            QLabel {
+                color: #cfd3db;
+                font-size: 12px;
+            }
+            QLabel#settingsHeader {
+                color: #f3f4f6;
+                font-size: 19px;
+                font-weight: 700;
+            }
+            QLabel#settingsSub {
+                color: #9ca3af;
+                font-size: 12px;
+            }
+            QLabel#sectionTitle {
+                color: #f3f4f6;
+                font-size: 14px;
+                font-weight: 600;
+            }
+            QLabel#sectionHint {
+                color: #98a2b3;
+                font-size: 11px;
+            }
+            QLabel#subsectionTitle {
+                color: #bcc3cf;
+                font-size: 11px;
+                font-weight: 600;
+                letter-spacing: 0.3px;
+            }
+            QLabel#formLabel {
+                color: #b3bac6;
+                font-size: 12px;
+                font-weight: 500;
+            }
+            QLineEdit {
+                background: #242424;
+                border: 1px solid #343434;
+                border-radius: 8px;
+                padding: 9px 12px;
+                color: #e5e7eb;
+                min-height: 22px;
+            }
+            QLineEdit:focus {
+                border-color: #4a9eff;
+            }
+            QPushButton {
+                background: #2a2a2a;
+                border: none;
+                border-radius: 8px;
+                color: #d1d5db;
+                padding: 9px 14px;
+                min-height: 22px;
+            }
+            QPushButton:hover {
+                background: #343434;
+                color: #fff;
+            }
+            QDialogButtonBox QPushButton {
+                min-width: 96px;
+            }
+            QScrollArea {
+                border: none;
+                background: transparent;
+            }
+            QScrollBar:vertical {
+                background: transparent;
+                width: 8px;
+                margin: 0;
+            }
+            QScrollBar::handle:vertical {
+                background: #3f3f3f;
+                border-radius: 4px;
+                min-height: 40px;
+            }
+            QScrollBar::handle:vertical:hover {
+                background: #525252;
+            }
+            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
+                height: 0;
+            }
+        """)
 
-        header = QLabel("Color Space Auto-Detection")
-        header.setStyleSheet("font-size: 14px; font-weight: 600; color: #e5e7eb;")
-        layout.addWidget(header)
+        root = QVBoxLayout(self)
+        root.setContentsMargins(18, 16, 18, 14)
+        root.setSpacing(10)
+
+        header = QLabel("Application Settings")
+        header.setObjectName("settingsHeader")
+        root.addWidget(header)
+
+        sub = QLabel("Configure conversion tools and color-detection behavior.")
+        sub.setObjectName("settingsSub")
+        root.addWidget(sub)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+
+        content = QWidget()
+        content_layout = QVBoxLayout(content)
+        content_layout.setContentsMargins(0, 8, 4, 8)
+        content_layout.setSpacing(22)
+
+        tool_frame = QFrame()
+        tool_layout = QVBoxLayout(tool_frame)
+        tool_layout.setContentsMargins(0, 0, 0, 0)
+        tool_layout.setSpacing(10)
+
+        tool_title = QLabel("Tool Paths")
+        tool_title.setObjectName("sectionTitle")
+        tool_layout.addWidget(tool_title)
+
+        tool_hint = QLabel("Configure executable/config paths and verify availability.")
+        tool_hint.setObjectName("sectionHint")
+        tool_layout.addWidget(tool_hint)
+
+        tool_form = self._new_form_layout()
+        tool_layout.addLayout(tool_form)
+
+        (
+            self.ffmpeg_path_edit,
+            self.ffmpeg_status_dot,
+            self.ffmpeg_status_label,
+        ) = self._build_path_row(
+            tool_form,
+            "FFmpeg",
+            "Path to ffmpeg executable (or leave blank to use PATH)",
+            self._tool_paths.get("ffmpeg_path", ""),
+            self._browse_ffmpeg,
+            label_width=150,
+        )
+        (
+            self.ocio_path_edit,
+            self.ocio_status_dot,
+            self.ocio_status_label,
+        ) = self._build_path_row(
+            tool_form,
+            "OCIO Config",
+            "/path/to/config.ocio (optional)",
+            self._tool_paths.get("ocio_config_path", ""),
+            self._browse_ocio_config,
+            label_width=150,
+        )
+        (
+            self.oiio_path_edit,
+            self.oiio_status_dot,
+            self.oiio_status_label,
+        ) = self._build_path_row(
+            tool_form,
+            "OpenImageIO",
+            "Folder containing OpenImageIO Python module (optional)",
+            self._tool_paths.get("oiio_python_path", ""),
+            self._browse_oiio_path,
+            label_width=150,
+        )
+
+        refresh_row = QHBoxLayout()
+        refresh_row.setContentsMargins(0, 2, 0, 0)
+        refresh_row.addStretch()
+        refresh_btn = QPushButton("Recheck Availability")
+        refresh_btn.clicked.connect(self.update_tool_statuses)
+        refresh_row.addWidget(refresh_btn)
+        tool_layout.addLayout(refresh_row)
+
+        content_layout.addWidget(tool_frame)
+
+        color_frame = QFrame()
+        color_layout = QVBoxLayout(color_frame)
+        color_layout.setContentsMargins(0, 0, 0, 0)
+        color_layout.setSpacing(10)
+
+        color_title = QLabel("Color Space Auto-Detection")
+        color_title.setObjectName("sectionTitle")
+        color_layout.addWidget(color_title)
 
         help_text = QLabel(
-            "Add custom suffix mappings per bit depth. Format: suffix=Color Space, suffix2=Color Space\n"
+            "Custom suffix maps format: suffix=Color Space, suffix2=Color Space\n"
             "Example: _srgb=sRGB - Texture, _rec709=sRGB - Display"
         )
-        help_text.setStyleSheet("color: #9ca3af; font-size: 11px;")
-        layout.addWidget(help_text)
+        help_text.setObjectName("sectionHint")
+        color_layout.addWidget(help_text)
 
-        layout.addWidget(QLabel("8-bit suffix map"))
-        self.suffix_8 = QLineEdit(self._settings.get("custom_suffix_map_8", ""))
+        suffix_title = QLabel("SUFFIX MAPS")
+        suffix_title.setObjectName("subsectionTitle")
+        color_layout.addWidget(suffix_title)
+
+        suffix_form = self._new_form_layout()
+        color_layout.addLayout(suffix_form)
+
+        self.suffix_8 = QLineEdit(self._color_settings.get("custom_suffix_map_8", ""))
         self.suffix_8.setPlaceholderText("_srgb=sRGB - Texture, _rec709=sRGB - Display")
-        layout.addWidget(self.suffix_8)
+        suffix_form.addRow(self._make_form_label("8-bit suffix map"), self.suffix_8)
 
-        layout.addWidget(QLabel("16-bit suffix map"))
-        self.suffix_16 = QLineEdit(self._settings.get("custom_suffix_map_16", ""))
+        self.suffix_16 = QLineEdit(self._color_settings.get("custom_suffix_map_16", ""))
         self.suffix_16.setPlaceholderText("_lin=Linear Rec.709 (sRGB), _raw=Raw")
-        layout.addWidget(self.suffix_16)
+        suffix_form.addRow(self._make_form_label("16-bit suffix map"), self.suffix_16)
 
-        layout.addWidget(QLabel("32-bit suffix map"))
-        self.suffix_32 = QLineEdit(self._settings.get("custom_suffix_map_32", ""))
+        self.suffix_32 = QLineEdit(self._color_settings.get("custom_suffix_map_32", ""))
         self.suffix_32.setPlaceholderText("_acescg=ACEScg, _raw=Raw")
-        layout.addWidget(self.suffix_32)
+        suffix_form.addRow(self._make_form_label("32-bit suffix map"), self.suffix_32)
 
-        pattern_header = QLabel("Filename Suffix Patterns")
-        pattern_header.setStyleSheet("margin-top: 6px; font-weight: 600; color: #e5e7eb;")
-        layout.addWidget(pattern_header)
+        patterns_title = QLabel("AUTO PATTERN TOKENS")
+        patterns_title.setObjectName("subsectionTitle")
+        color_layout.addWidget(patterns_title)
 
-        patterns = self._settings.get("patterns", {})
+        pattern_form = self._new_form_layout()
+        color_layout.addLayout(pattern_form)
+
+        patterns = self._color_settings.get("patterns", {})
         self.raw_suffix = QLineEdit(patterns.get("raw", "_raw"))
         self.lin_suffix = QLineEdit(patterns.get("lin_srgb", "_lin_srgb"))
         self.aces_suffix = QLineEdit(patterns.get("acescg", "_acescg"))
         self.srgb_suffix = QLineEdit(patterns.get("srgb_texture", "_srgb_texture"))
-        for label, widget in [
-            ("raw", self.raw_suffix),
-            ("lin_srgb", self.lin_suffix),
-            ("acescg", self.aces_suffix),
-            ("srgb_texture", self.srgb_suffix),
-        ]:
-            layout.addWidget(QLabel(label))
-            layout.addWidget(widget)
 
-        custom_header = QLabel("Custom Substrings (comma-separated)")
-        custom_header.setStyleSheet("margin-top: 6px; font-weight: 600; color: #e5e7eb;")
-        layout.addWidget(custom_header)
-        custom = self._settings.get("custom_patterns", {})
+        pattern_form.addRow(self._make_form_label("Pattern raw"), self.raw_suffix)
+        pattern_form.addRow(self._make_form_label("Pattern lin_srgb"), self.lin_suffix)
+        pattern_form.addRow(self._make_form_label("Pattern acescg"), self.aces_suffix)
+        pattern_form.addRow(self._make_form_label("Pattern srgb_texture"), self.srgb_suffix)
+
+        custom_title = QLabel("CUSTOM TOKEN LISTS (comma-separated)")
+        custom_title.setObjectName("subsectionTitle")
+        color_layout.addWidget(custom_title)
+
+        custom_form = self._new_form_layout()
+        color_layout.addLayout(custom_form)
+
+        custom = self._color_settings.get("custom_patterns", {})
         self.raw_custom = QLineEdit(", ".join(custom.get("raw", [])))
         self.lin_custom = QLineEdit(", ".join(custom.get("lin_srgb", [])))
         self.aces_custom = QLineEdit(", ".join(custom.get("acescg", [])))
         self.srgb_custom = QLineEdit(", ".join(custom.get("srgb_texture", [])))
-        for label, widget in [
-            ("raw", self.raw_custom),
-            ("lin_srgb", self.lin_custom),
-            ("acescg", self.aces_custom),
-            ("srgb_texture", self.srgb_custom),
-        ]:
-            layout.addWidget(QLabel(label))
-            layout.addWidget(widget)
 
-        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
+        custom_form.addRow(self._make_form_label("Custom raw"), self.raw_custom)
+        custom_form.addRow(self._make_form_label("Custom lin_srgb"), self.lin_custom)
+        custom_form.addRow(self._make_form_label("Custom acescg"), self.aces_custom)
+        custom_form.addRow(self._make_form_label("Custom srgb_texture"), self.srgb_custom)
+
+        content_layout.addWidget(color_frame)
+        content_layout.addStretch()
+
+        scroll.setWidget(content)
+        root.addWidget(scroll, 1)
+
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel
+        )
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
-        layout.addWidget(buttons)
+        root.addWidget(buttons)
+
+        self.ffmpeg_path_edit.textChanged.connect(self.update_tool_statuses)
+        self.ocio_path_edit.textChanged.connect(self.update_tool_statuses)
+        self.oiio_path_edit.textChanged.connect(self.update_tool_statuses)
+
+    def _new_form_layout(self) -> QFormLayout:
+        """Create a consistent clean form layout."""
+        form = QFormLayout()
+        form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
+        form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        form.setFormAlignment(Qt.AlignmentFlag.AlignTop)
+        form.setHorizontalSpacing(14)
+        form.setVerticalSpacing(11)
+        form.setContentsMargins(0, 0, 0, 0)
+        return form
+
+    def _make_form_label(self, text: str, width: int = 180) -> QLabel:
+        """Create a fixed-width form label for cleaner alignment."""
+        label = QLabel(text)
+        label.setObjectName("formLabel")
+        label.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        label.setFixedWidth(width)
+        return label
+
+    def _build_path_row(
+        self,
+        form_layout,
+        label_text,
+        placeholder,
+        initial_value,
+        browse_callback,
+        label_width: int = 180,
+    ):
+        edit = QLineEdit(initial_value)
+        edit.setPlaceholderText(placeholder)
+
+        browse_btn = QPushButton("Browse")
+        browse_btn.setFixedWidth(88)
+        browse_btn.clicked.connect(browse_callback)
+
+        status_dot = QLabel("●")
+        status_dot.setStyleSheet("color: #6b7280; font-size: 14px;")
+        status_text = QLabel("Checking...")
+        status_text.setStyleSheet("color: #9ca3af; font-size: 11px;")
+        status_text.setMinimumWidth(108)
+
+        row_widget = QWidget()
+        row_layout = QHBoxLayout(row_widget)
+        row_layout.setContentsMargins(0, 0, 0, 0)
+        row_layout.setSpacing(8)
+        row_layout.addWidget(edit, 1)
+        row_layout.addWidget(browse_btn)
+        row_layout.addWidget(status_dot)
+        row_layout.addWidget(status_text)
+
+        form_layout.addRow(self._make_form_label(label_text, width=label_width), row_widget)
+        return edit, status_dot, status_text
+
+    def _set_status(self, dot: QLabel, text_label: QLabel, ok: bool, message: str):
+        dot.setStyleSheet(f"color: {'#22c55e' if ok else '#ef4444'}; font-size: 14px;")
+        text_label.setText(message)
+        text_label.setStyleSheet(f"color: {'#86efac' if ok else '#fca5a5'}; font-size: 11px;")
+
+    def _check_ffmpeg(self, value: str) -> tuple[bool, str]:
+        candidate = value.strip() or (shutil.which("ffmpeg") or "")
+        if not candidate:
+            return False, "Not found"
+
+        try:
+            result = subprocess.run(
+                [candidate, "-version"],
+                capture_output=True,
+                text=True,
+                timeout=4,
+            )
+            if result.returncode != 0:
+                return False, "Not executable"
+            return True, "Available"
+        except Exception:
+            return False, "Not executable"
+
+    def _check_ocio(self, value: str) -> tuple[bool, str]:
+        path = value.strip()
+        try:
+            ocio_module = importlib.import_module("PyOpenColorIO")
+        except Exception:
+            return False, "PyOpenColorIO missing"
+
+        if path:
+            if not Path(path).exists():
+                return False, "Config missing"
+            try:
+                ocio_module.Config.CreateFromFile(path)
+                return True, "Config loaded"
+            except Exception:
+                return False, "Invalid config"
+
+        try:
+            ocio_module.GetCurrentConfig()
+            return True, "System config"
+        except Exception:
+            return False, "No system config"
+
+    def _check_oiio(self, value: str) -> tuple[bool, str]:
+        path = value.strip()
+        added_path = False
+        try:
+            if path:
+                p = Path(path)
+                if not p.exists() or not p.is_dir():
+                    return False, "Folder missing"
+                if path not in sys.path:
+                    sys.path.insert(0, path)
+                    added_path = True
+
+            importlib.import_module("OpenImageIO")
+            return True, "Module available"
+        except Exception:
+            return False, "Module not found"
+        finally:
+            if added_path and path in sys.path:
+                sys.path.remove(path)
+
+    def update_tool_statuses(self):
+        ffmpeg_ok, ffmpeg_msg = self._check_ffmpeg(self.ffmpeg_path_edit.text())
+        self._set_status(self.ffmpeg_status_dot, self.ffmpeg_status_label, ffmpeg_ok, ffmpeg_msg)
+
+        ocio_ok, ocio_msg = self._check_ocio(self.ocio_path_edit.text())
+        self._set_status(self.ocio_status_dot, self.ocio_status_label, ocio_ok, ocio_msg)
+
+        oiio_ok, oiio_msg = self._check_oiio(self.oiio_path_edit.text())
+        self._set_status(self.oiio_status_dot, self.oiio_status_label, oiio_ok, oiio_msg)
+
+    def _browse_ffmpeg(self):
+        path, _ = QFileDialog.getOpenFileName(self, "Select FFmpeg Executable")
+        if path:
+            self.ffmpeg_path_edit.setText(path)
+
+    def _browse_ocio_config(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Select OCIO Config", "", "OCIO Config (*.ocio);;All Files (*)"
+        )
+        if path:
+            self.ocio_path_edit.setText(path)
+
+    def _browse_oiio_path(self):
+        folder = QFileDialog.getExistingDirectory(self, "Select OpenImageIO Module Folder")
+        if folder:
+            self.oiio_path_edit.setText(folder)
 
     def get_settings(self) -> dict:
         def split_csv(value: str) -> list:
             return [v.strip() for v in value.split(",") if v.strip()]
 
         return {
-            "custom_suffix_map_8": self.suffix_8.text().strip(),
-            "custom_suffix_map_16": self.suffix_16.text().strip(),
-            "custom_suffix_map_32": self.suffix_32.text().strip(),
-            "patterns": {
-                "raw": self.raw_suffix.text().strip() or "_raw",
-                "lin_srgb": self.lin_suffix.text().strip() or "_lin_srgb",
-                "acescg": self.aces_suffix.text().strip() or "_acescg",
-                "srgb_texture": self.srgb_suffix.text().strip() or "_srgb_texture",
+            "tool_paths": {
+                "ffmpeg_path": self.ffmpeg_path_edit.text().strip(),
+                "ffprobe_path": self._tool_paths.get("ffprobe_path", "").strip(),
+                "ocio_config_path": self.ocio_path_edit.text().strip(),
+                "oiio_python_path": self.oiio_path_edit.text().strip(),
             },
-            "custom_patterns": {
-                "raw": split_csv(self.raw_custom.text()),
-                "lin_srgb": split_csv(self.lin_custom.text()),
-                "acescg": split_csv(self.aces_custom.text()),
-                "srgb_texture": split_csv(self.srgb_custom.text()),
+            "color_detection": {
+                "custom_suffix_map_8": self.suffix_8.text().strip(),
+                "custom_suffix_map_16": self.suffix_16.text().strip(),
+                "custom_suffix_map_32": self.suffix_32.text().strip(),
+                "patterns": {
+                    "raw": self.raw_suffix.text().strip() or "_raw",
+                    "lin_srgb": self.lin_suffix.text().strip() or "_lin_srgb",
+                    "acescg": self.aces_suffix.text().strip() or "_acescg",
+                    "srgb_texture": self.srgb_suffix.text().strip() or "_srgb_texture",
+                },
+                "custom_patterns": {
+                    "raw": split_csv(self.raw_custom.text()),
+                    "lin_srgb": split_csv(self.lin_custom.text()),
+                    "acescg": split_csv(self.aces_custom.text()),
+                    "srgb_texture": split_csv(self.srgb_custom.text()),
+                },
             },
         }

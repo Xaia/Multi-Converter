@@ -3,7 +3,7 @@ Multi-Converter - Conversion Panel Widget
 """
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, 
-    QComboBox, QSpinBox, QCheckBox, QGroupBox,
+    QComboBox, QSpinBox, QDoubleSpinBox, QCheckBox, QGroupBox,
     QFormLayout, QLineEdit, QPushButton, QFileDialog,
     QSlider, QFrame, QScrollArea, QGridLayout
 )
@@ -64,7 +64,11 @@ class SectionCard(QFrame):
     
     def add_row(self, label_text: str, widget: QWidget):
         """Add a labeled row to the card."""
-        row = QHBoxLayout()
+        row_widget = QWidget()
+        row_widget.setStyleSheet("background: transparent;")
+
+        row = QHBoxLayout(row_widget)
+        row.setContentsMargins(0, 0, 0, 0)
         row.setSpacing(12)
         
         label = QLabel(label_text)
@@ -73,7 +77,8 @@ class SectionCard(QFrame):
         row.addWidget(label)
         
         row.addWidget(widget, 1)
-        self.content_layout.addLayout(row)
+        self.content_layout.addWidget(row_widget)
+        return row_widget
     
     def add_widget(self, widget: QWidget):
         """Add a widget directly to the content area."""
@@ -163,7 +168,7 @@ class ConversionPanel(QWidget):
     """
     
     SPINBOX_STYLE = """
-        QSpinBox {
+        QSpinBox, QDoubleSpinBox {
             background: #2a2a2a;
             border: 1px solid #383838;
             border-radius: 8px;
@@ -171,10 +176,11 @@ class ConversionPanel(QWidget):
             color: #e0e0e0;
             font-size: 13px;
         }
-        QSpinBox:hover {
+        QSpinBox:hover, QDoubleSpinBox:hover {
             border-color: #484848;
         }
-        QSpinBox::up-button, QSpinBox::down-button {
+        QSpinBox::up-button, QSpinBox::down-button,
+        QDoubleSpinBox::up-button, QDoubleSpinBox::down-button {
             background: transparent;
             border: none;
             width: 20px;
@@ -257,22 +263,28 @@ class ConversionPanel(QWidget):
         
         # Output format card
         format_card = SectionCard("Output Format", "#4a9eff")
+
+        self.video_output_mode_combo = QComboBox()
+        self.video_output_mode_combo.setStyleSheet(self.COMBO_STYLE)
+        self.video_output_mode_combo.addItems(["Video File", "Image Sequence"])
+        self.video_output_mode_combo.currentTextChanged.connect(self.update_video_mode_options)
+        self.video_mode_row = format_card.add_row("Mode", self.video_output_mode_combo)
         
         self.container_combo = QComboBox()
         self.container_combo.setStyleSheet(self.COMBO_STYLE)
         self.container_combo.addItems(["MP4", "WebM", "MKV", "MOV", "AVI"])
         self.container_combo.currentTextChanged.connect(self.on_container_changed)
-        format_card.add_row("Container", self.container_combo)
+        self.container_row = format_card.add_row("Container", self.container_combo)
         
         self.codec_combo = QComboBox()
         self.codec_combo.setStyleSheet(self.COMBO_STYLE)
         self.codec_combo.addItems(["H.264 (libx264)", "H.265 (libx265)", "VP9", "AV1 (libaom)", "AV1 (SVT-AV1)"])
-        format_card.add_row("Video Codec", self.codec_combo)
+        self.codec_row = format_card.add_row("Video Codec", self.codec_combo)
         
         self.audio_codec_combo = QComboBox()
         self.audio_codec_combo.setStyleSheet(self.COMBO_STYLE)
         self.audio_codec_combo.addItems(["AAC", "Opus", "MP3", "Copy", "No Audio"])
-        format_card.add_row("Audio Codec", self.audio_codec_combo)
+        self.audio_codec_row = format_card.add_row("Audio Codec", self.audio_codec_combo)
         
         layout.addWidget(format_card)
         
@@ -280,13 +292,13 @@ class ConversionPanel(QWidget):
         self.on_container_changed(self.container_combo.currentText())
         
         # Quality card
-        quality_card = SectionCard("Quality Settings", "#10b981")
+        self.quality_card = SectionCard("Quality Settings", "#10b981")
         
         self.quality_mode_combo = QComboBox()
         self.quality_mode_combo.setStyleSheet(self.COMBO_STYLE)
         self.quality_mode_combo.addItems(["CRF (Constant Quality)", "Bitrate", "Two-Pass"])
         self.quality_mode_combo.currentIndexChanged.connect(self.update_quality_widgets)
-        quality_card.add_row("Mode", self.quality_mode_combo)
+        self.quality_card.add_row("Mode", self.quality_mode_combo)
         
         # CRF slider
         crf_widget = QWidget()
@@ -307,7 +319,7 @@ class ConversionPanel(QWidget):
         self.crf_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         crf_layout.addWidget(self.crf_label)
         
-        quality_card.add_row("CRF", crf_widget)
+        self.quality_card.add_row("CRF", crf_widget)
         
         # Bitrate
         self.bitrate_spin = QSpinBox()
@@ -316,41 +328,142 @@ class ConversionPanel(QWidget):
         self.bitrate_spin.setValue(5000)
         self.bitrate_spin.setSuffix(" kbps")
         self.bitrate_spin.setEnabled(False)
-        quality_card.add_row("Bitrate", self.bitrate_spin)
+        self.quality_card.add_row("Bitrate", self.bitrate_spin)
         
         # Preset
         self.preset_combo = QComboBox()
         self.preset_combo.setStyleSheet(self.COMBO_STYLE)
         self.preset_combo.addItems(["ultrafast", "superfast", "veryfast", "faster", "fast", "medium", "slow", "slower", "veryslow"])
         self.preset_combo.setCurrentText("medium")
-        quality_card.add_row("Preset", self.preset_combo)
+        self.quality_card.add_row("Preset", self.preset_combo)
         
-        layout.addWidget(quality_card)
+        layout.addWidget(self.quality_card)
         
         # Resolution card
-        resolution_card = SectionCard("Resolution & Scaling", "#f59e0b")
+        self.resolution_card = SectionCard("Resolution & Scaling", "#f59e0b")
         
         self.resolution_combo = QComboBox()
         self.resolution_combo.setStyleSheet(self.COMBO_STYLE)
         self.resolution_combo.addItems(["Original", "4K (3840x2160)", "1440p (2560x1440)", "1080p (1920x1080)", "720p (1280x720)", "480p (854x480)", "Custom"])
-        resolution_card.add_row("Resolution", self.resolution_combo)
+        self.resolution_card.add_row("Resolution", self.resolution_combo)
         
         self.fps_combo = QComboBox()
         self.fps_combo.setStyleSheet(self.COMBO_STYLE)
         self.fps_combo.addItems(["Original", "60", "30", "24", "25", "29.97", "23.976"])
-        resolution_card.add_row("Frame Rate", self.fps_combo)
+        self.resolution_card.add_row("Frame Rate", self.fps_combo)
         
-        layout.addWidget(resolution_card)
+        layout.addWidget(self.resolution_card)
         
         # Hardware acceleration card
-        hw_card = SectionCard("Hardware Acceleration", "#8b5cf6")
+        self.hw_card = SectionCard("Hardware Acceleration", "#8b5cf6")
         
         self.hw_accel_combo = QComboBox()
         self.hw_accel_combo.setStyleSheet(self.COMBO_STYLE)
         self.hw_accel_combo.addItems(["None (CPU)", "NVIDIA NVENC", "AMD AMF", "Intel QSV", "VAAPI"])
-        hw_card.add_row("Encoder", self.hw_accel_combo)
+        self.hw_card.add_row("Encoder", self.hw_accel_combo)
         
-        layout.addWidget(hw_card)
+        layout.addWidget(self.hw_card)
+
+        # Image sequence card
+        self.sequence_card = SectionCard("Image Sequence", "#06b6d4")
+
+        self.sequence_format_combo = QComboBox()
+        self.sequence_format_combo.setStyleSheet(self.COMBO_STYLE)
+        self.sequence_format_combo.addItems(["JPEG", "PNG", "EXR"])
+        self.sequence_format_combo.currentTextChanged.connect(self.update_sequence_format_options)
+        self.sequence_card.add_row("Format", self.sequence_format_combo)
+
+        self.sequence_colorspace_combo = QComboBox()
+        self.sequence_colorspace_combo.setStyleSheet(self.COMBO_STYLE)
+        self.sequence_colorspace_combo.addItems([
+            "ACEScg",
+            "ACES2065-1",
+            "Linear Rec.709 (sRGB)",
+            "sRGB - Display",
+            "Raw (No Conversion)",
+        ])
+        self.sequence_colorspace_combo.setCurrentText("ACEScg")
+        self.sequence_colorspace_row = self.sequence_card.add_row("Output CS", self.sequence_colorspace_combo)
+
+        self.sequence_range_mode_combo = QComboBox()
+        self.sequence_range_mode_combo.setStyleSheet(self.COMBO_STYLE)
+        self.sequence_range_mode_combo.addItems(["Full Clip", "Time Range (seconds)"])
+        self.sequence_range_mode_combo.currentTextChanged.connect(self.update_sequence_range_mode)
+        self.sequence_card.add_row("Clip Range", self.sequence_range_mode_combo)
+
+        self.sequence_start_frame_spin = QSpinBox()
+        self.sequence_start_frame_spin.setStyleSheet(self.SPINBOX_STYLE)
+        self.sequence_start_frame_spin.setRange(1, 1_000_000)
+        self.sequence_start_frame_spin.setValue(1001)
+        self.sequence_card.add_row("Start Frame", self.sequence_start_frame_spin)
+
+        self.sequence_end_frame_spin = QSpinBox()
+        self.sequence_end_frame_spin.setStyleSheet(self.SPINBOX_STYLE)
+        self.sequence_end_frame_spin.setRange(1, 1_000_000)
+        self.sequence_end_frame_spin.setValue(1001)
+        self.sequence_card.add_row("End Frame", self.sequence_end_frame_spin)
+
+        self.sequence_start_time_spin = QDoubleSpinBox()
+        self.sequence_start_time_spin.setStyleSheet(self.SPINBOX_STYLE)
+        self.sequence_start_time_spin.setDecimals(3)
+        self.sequence_start_time_spin.setRange(0.0, 86_400.0)
+        self.sequence_start_time_spin.setSingleStep(0.25)
+        self.sequence_start_time_spin.setValue(0.0)
+        self.sequence_start_time_spin.setSuffix(" s")
+        self.sequence_card.add_row("Start Time", self.sequence_start_time_spin)
+
+        self.sequence_end_time_spin = QDoubleSpinBox()
+        self.sequence_end_time_spin.setStyleSheet(self.SPINBOX_STYLE)
+        self.sequence_end_time_spin.setDecimals(3)
+        self.sequence_end_time_spin.setRange(0.0, 86_400.0)
+        self.sequence_end_time_spin.setSingleStep(0.25)
+        self.sequence_end_time_spin.setValue(10.0)
+        self.sequence_end_time_spin.setSuffix(" s")
+        self.sequence_card.add_row("End Time", self.sequence_end_time_spin)
+
+        layout.addWidget(self.sequence_card)
+        layout.removeWidget(self.sequence_card)
+        layout.insertWidget(1, self.sequence_card)
+
+        # Video quick presets card
+        self.video_presets_card = SectionCard("Quick Presets", "#8b5cf6")
+
+        video_preset_widget = QWidget()
+        video_preset_widget.setStyleSheet("background: transparent;")
+        video_preset_layout = QHBoxLayout(video_preset_widget)
+        video_preset_layout.setContentsMargins(0, 0, 0, 0)
+        video_preset_layout.setSpacing(8)
+
+        preset_btn_style = """
+            QPushButton {
+                background: #2a2a2a;
+                border: 1px solid #383838;
+                border-radius: 8px;
+                padding: 10px 12px;
+                color: #aaa;
+                font-size: 11px;
+            }
+            QPushButton:hover {
+                background: #363636;
+                color: #fff;
+                border-color: #4a9eff;
+            }
+        """
+
+        mov_to_exr_btn = QPushButton("MOV -> EXR (ACEScg)")
+        mov_to_exr_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        mov_to_exr_btn.setStyleSheet(preset_btn_style)
+        mov_to_exr_btn.clicked.connect(lambda: self.apply_video_quick_preset("mov_to_exr_aces"))
+        video_preset_layout.addWidget(mov_to_exr_btn)
+
+        mp4_to_exr_btn = QPushButton("MP4 -> EXR (ACEScg)")
+        mp4_to_exr_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        mp4_to_exr_btn.setStyleSheet(preset_btn_style)
+        mp4_to_exr_btn.clicked.connect(lambda: self.apply_video_quick_preset("mp4_to_exr_aces"))
+        video_preset_layout.addWidget(mp4_to_exr_btn)
+
+        self.video_presets_card.add_widget(video_preset_widget)
+        layout.addWidget(self.video_presets_card)
         
         # Output card
         output_card = SectionCard("Output", "#ec4899")
@@ -393,30 +506,85 @@ class ConversionPanel(QWidget):
         output_card.add_row("Suffix", self.suffix_edit)
         
         layout.addWidget(output_card)
+        self.update_sequence_range_mode(self.sequence_range_mode_combo.currentText())
+        self.update_sequence_format_options(self.sequence_format_combo.currentText())
+        self.update_video_mode_options(self.video_output_mode_combo.currentText())
     
     def setup_image_ui(self, layout: QVBoxLayout):
         """Set up image conversion options."""
         
         # Output format card
         format_card = SectionCard("Output Format", "#4a9eff")
+
+        self.image_output_mode_combo = QComboBox()
+        self.image_output_mode_combo.setStyleSheet(self.COMBO_STYLE)
+        self.image_output_mode_combo.addItems(["Image Files", "Video (Sequence -> MP4)"])
+        self.image_output_mode_combo.currentTextChanged.connect(self.update_image_output_mode)
+        format_card.add_row("Mode", self.image_output_mode_combo)
         
         self.image_format_combo = QComboBox()
         self.image_format_combo.setStyleSheet(self.COMBO_STYLE)
         self.image_format_combo.addItems(["EXR", "JPEG", "PNG", "TIFF"])
         self.image_format_combo.currentTextChanged.connect(self.update_image_options)
-        format_card.add_row("Format", self.image_format_combo)
+        self.image_format_row = format_card.add_row("Format", self.image_format_combo)
         
         self.bit_depth_combo = QComboBox()
         self.bit_depth_combo.setStyleSheet(self.COMBO_STYLE)
         self.bit_depth_combo.addItems(["16-bit Half Float", "32-bit Float", "8-bit", "16-bit Integer"])
-        format_card.add_row("Bit Depth", self.bit_depth_combo)
+        self.bit_depth_row = format_card.add_row("Bit Depth", self.bit_depth_combo)
         
         self.compression_combo = QComboBox()
         self.compression_combo.setStyleSheet(self.COMBO_STYLE)
         self.compression_combo.addItems(["ZIP", "PIZ", "DWAA", "DWAB", "None"])
-        format_card.add_row("Compression", self.compression_combo)
+        self.compression_row = format_card.add_row("Compression", self.compression_combo)
         
         layout.addWidget(format_card)
+
+        # Image sequence to video card
+        self.sequence_video_card = SectionCard("Image Sequence To Video", "#06b6d4")
+
+        self.sequence_video_fps_combo = QComboBox()
+        self.sequence_video_fps_combo.setStyleSheet(self.COMBO_STYLE)
+        self.sequence_video_fps_combo.addItems(["24", "25", "30", "60"])
+        self.sequence_video_fps_combo.setCurrentText("24")
+        self.sequence_video_card.add_row("Frame Rate", self.sequence_video_fps_combo)
+
+        self.sequence_video_codec_combo = QComboBox()
+        self.sequence_video_codec_combo.setStyleSheet(self.COMBO_STYLE)
+        self.sequence_video_codec_combo.addItems(["H.264 (libx264)", "H.265 (libx265)"])
+        self.sequence_video_card.add_row("Codec", self.sequence_video_codec_combo)
+
+        self.sequence_video_preset_combo = QComboBox()
+        self.sequence_video_preset_combo.setStyleSheet(self.COMBO_STYLE)
+        self.sequence_video_preset_combo.addItems(
+            ["ultrafast", "superfast", "veryfast", "faster", "fast", "medium", "slow", "slower", "veryslow"]
+        )
+        self.sequence_video_preset_combo.setCurrentText("medium")
+        self.sequence_video_card.add_row("Preset", self.sequence_video_preset_combo)
+
+        seq_crf_widget = QWidget()
+        seq_crf_widget.setStyleSheet("background: transparent;")
+        seq_crf_layout = QHBoxLayout(seq_crf_widget)
+        seq_crf_layout.setContentsMargins(0, 0, 0, 0)
+        seq_crf_layout.setSpacing(12)
+
+        self.sequence_video_crf_slider = QSlider(Qt.Orientation.Horizontal)
+        self.sequence_video_crf_slider.setStyleSheet(self.SLIDER_STYLE)
+        self.sequence_video_crf_slider.setRange(0, 51)
+        self.sequence_video_crf_slider.setValue(18)
+        self.sequence_video_crf_slider.valueChanged.connect(self.update_sequence_video_crf_label)
+        seq_crf_layout.addWidget(self.sequence_video_crf_slider)
+
+        self.sequence_video_crf_label = QLabel("18")
+        self.sequence_video_crf_label.setStyleSheet(
+            "color: #4a9eff; font-weight: 600; font-size: 14px; min-width: 28px;"
+        )
+        self.sequence_video_crf_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        seq_crf_layout.addWidget(self.sequence_video_crf_label)
+        self.sequence_video_card.add_row("CRF", seq_crf_widget)
+
+        self.sequence_video_card.setVisible(False)
+        layout.addWidget(self.sequence_video_card)
         
         # Color management card
         color_card = SectionCard("Color Management", "#10b981")
@@ -584,9 +752,70 @@ class ConversionPanel(QWidget):
         
         self.jpeg_card.setVisible(False)
         layout.addWidget(self.jpeg_card)
+
+        # PNG options card
+        self.png_card = SectionCard("PNG Options", "#f59e0b")
+
+        self.png_hdr_check = QCheckBox("Enable HDR tagging (cICP)")
+        self.png_hdr_check.setStyleSheet("""
+            QCheckBox {
+                color: #ccc;
+                font-size: 13px;
+                spacing: 8px;
+            }
+            QCheckBox::indicator {
+                width: 18px;
+                height: 18px;
+                border-radius: 4px;
+                border: 1px solid #383838;
+                background: #2a2a2a;
+            }
+            QCheckBox::indicator:checked {
+                background: #4a9eff;
+                border-color: #4a9eff;
+            }
+        """)
+        self.png_hdr_check.toggled.connect(self.update_png_hdr_options)
+        self.png_card.add_widget(self.png_hdr_check)
+
+        self.png_hdr_preset_combo = QComboBox()
+        self.png_hdr_preset_combo.setStyleSheet(self.COMBO_STYLE)
+        self.png_hdr_preset_combo.addItems([
+            "BT.2100 PQ (BT.2020 primaries, full range)",
+            "BT.2100 HLG (BT.2020 primaries, full range)",
+            "sRGB (BT.709 primaries, full range)",
+        ])
+        self.png_card.add_row("Tag Preset", self.png_hdr_preset_combo)
+
+        self.png_strip_conflicts_check = QCheckBox("Strip conflicting chunks (sRGB/gAMA/cHRM/iCCP)")
+        self.png_strip_conflicts_check.setChecked(True)
+        self.png_strip_conflicts_check.setStyleSheet("""
+            QCheckBox {
+                color: #b5b5b5;
+                font-size: 12px;
+                spacing: 8px;
+            }
+            QCheckBox::indicator {
+                width: 18px;
+                height: 18px;
+                border-radius: 4px;
+                border: 1px solid #383838;
+                background: #2a2a2a;
+            }
+            QCheckBox::indicator:checked {
+                background: #4a9eff;
+                border-color: #4a9eff;
+            }
+        """)
+        self.png_card.add_widget(self.png_strip_conflicts_check)
+
+        self.png_card.setVisible(False)
+        layout.addWidget(self.png_card)
+        self.update_png_hdr_options(False)
         
         # Quick presets card
         presets_card = SectionCard("Quick Presets", "#8b5cf6")
+        self.image_presets_card = presets_card
         
         preset_widget = QWidget()
         preset_widget.setStyleSheet("background: transparent;")
@@ -610,23 +839,11 @@ class ConversionPanel(QWidget):
             }
         """
         
-        jpg_to_aces_btn = QPushButton("JPG → ACES")
-        jpg_to_aces_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        jpg_to_aces_btn.setStyleSheet(preset_btn_style)
-        jpg_to_aces_btn.clicked.connect(lambda: self.apply_preset("jpg_to_aces"))
-        preset_layout.addWidget(jpg_to_aces_btn)
-        
-        exr_to_srgb_btn = QPushButton("EXR → sRGB")
-        exr_to_srgb_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        exr_to_srgb_btn.setStyleSheet(preset_btn_style)
-        exr_to_srgb_btn.clicked.connect(lambda: self.apply_preset("exr_to_srgb"))
-        preset_layout.addWidget(exr_to_srgb_btn)
-        
-        tiff_to_aces_btn = QPushButton("TIFF → ACES")
-        tiff_to_aces_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        tiff_to_aces_btn.setStyleSheet(preset_btn_style)
-        tiff_to_aces_btn.clicked.connect(lambda: self.apply_preset("tiff_to_aces"))
-        preset_layout.addWidget(tiff_to_aces_btn)
+        exr_aces_to_jpg_btn = QPushButton("EXR(ACEScg) -> JPG")
+        exr_aces_to_jpg_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        exr_aces_to_jpg_btn.setStyleSheet(preset_btn_style)
+        exr_aces_to_jpg_btn.clicked.connect(lambda: self.apply_preset("exr_aces_to_jpg"))
+        preset_layout.addWidget(exr_aces_to_jpg_btn)
         
         presets_card.add_widget(preset_widget)
         layout.addWidget(presets_card)
@@ -672,9 +889,14 @@ class ConversionPanel(QWidget):
         output_card.add_row("Suffix", self.image_suffix_edit)
         
         layout.addWidget(output_card)
+        self.update_image_output_mode(self.image_output_mode_combo.currentText())
     
     def update_quality_widgets(self, index: int):
         """Update quality widgets based on mode selection."""
+        if hasattr(self, "video_output_mode_combo") and self.video_output_mode_combo.currentText() == "Image Sequence":
+            self.crf_slider.setEnabled(False)
+            self.bitrate_spin.setEnabled(False)
+            return
         is_crf = index == 0
         self.crf_slider.setEnabled(is_crf)
         self.bitrate_spin.setEnabled(not is_crf)
@@ -686,14 +908,123 @@ class ConversionPanel(QWidget):
     def update_jpeg_label(self, value: int):
         """Update JPEG quality label."""
         self.jpeg_quality_label.setText(str(value))
+
+    def update_sequence_video_crf_label(self, value: int):
+        """Update sequence-to-video CRF label."""
+        self.sequence_video_crf_label.setText(str(value))
+
+    def update_video_mode_options(self, mode_text: str):
+        """Toggle relevant controls for video file vs image sequence output."""
+        is_sequence = mode_text == "Image Sequence"
+
+        # Video-file-only controls
+        self.container_row.setVisible(not is_sequence)
+        self.codec_row.setVisible(not is_sequence)
+        self.audio_codec_row.setVisible(not is_sequence)
+        self.container_combo.setEnabled(not is_sequence)
+        self.codec_combo.setEnabled(not is_sequence)
+        self.audio_codec_combo.setEnabled(not is_sequence)
+        self.quality_mode_combo.setEnabled(not is_sequence)
+        self.crf_slider.setEnabled(not is_sequence and self.quality_mode_combo.currentIndex() == 0)
+        self.bitrate_spin.setEnabled(not is_sequence and self.quality_mode_combo.currentIndex() != 0)
+        self.preset_combo.setEnabled(not is_sequence)
+        self.hw_accel_combo.setEnabled(not is_sequence)
+
+        # Keep the sequence workflow focused/clean.
+        self.quality_card.setVisible(not is_sequence)
+        self.resolution_card.setVisible(not is_sequence)
+        self.hw_card.setVisible(not is_sequence)
+        self.video_presets_card.setVisible(is_sequence)
+        self.sequence_card.setVisible(is_sequence)
+        self._sync_video_sequence_suffix()
+
+    def update_sequence_range_mode(self, range_mode: str):
+        """Enable only range fields needed by current sequence range mode."""
+        is_time = range_mode == "Time Range (seconds)"
+        # Frame numbering controls are always active for naming conventions.
+        self.sequence_start_frame_spin.setEnabled(True)
+        self.sequence_end_frame_spin.setEnabled(True)
+        self.sequence_start_time_spin.setEnabled(is_time)
+        self.sequence_end_time_spin.setEnabled(is_time)
+
+    def update_sequence_format_options(self, format_text: str):
+        """Update sequence options based on output image format."""
+        is_exr = format_text == "EXR"
+        self.sequence_colorspace_row.setVisible(is_exr)
+        if is_exr:
+            # EXR sequence workflow defaults to ACEScg.
+            self.sequence_colorspace_combo.setCurrentText("ACEScg")
+        else:
+            self.sequence_colorspace_combo.setCurrentText("sRGB - Display")
+        self._sync_video_sequence_suffix()
+
+    def _sync_video_sequence_suffix(self):
+        """Keep sequence suffix defaults in sync with output mode/format."""
+        is_sequence = self.video_output_mode_combo.currentText() == "Image Sequence"
+        is_exr = self.sequence_format_combo.currentText() == "EXR"
+        current_suffix = self.suffix_edit.text().strip()
+
+        if not is_sequence:
+            self.suffix_edit.setPlaceholderText("_converted")
+            if current_suffix in {"_frames", "_acescg", "_acescg_seq"}:
+                self.suffix_edit.clear()
+            return
+
+        auto_suffix = "_acescg" if is_exr else "_frames"
+        self.suffix_edit.setPlaceholderText(auto_suffix)
+        if current_suffix in {"", "_converted", "_frames", "_acescg", "_acescg_seq"}:
+            self.suffix_edit.setText(auto_suffix)
+
+    def update_png_hdr_options(self, enabled: bool):
+        """Enable/disable PNG HDR tagging controls."""
+        self.png_hdr_preset_combo.setEnabled(enabled)
+        self.png_strip_conflicts_check.setEnabled(enabled)
+
+    def update_image_output_mode(self, mode_text: str):
+        """Toggle between image-file conversion and sequence-to-video conversion."""
+        is_video_mode = mode_text == "Video (Sequence -> MP4)"
+
+        self.sequence_video_card.setVisible(is_video_mode)
+        self.image_format_row.setVisible(not is_video_mode)
+        self.bit_depth_row.setVisible(not is_video_mode)
+        self.compression_row.setVisible(not is_video_mode)
+        self.image_presets_card.setVisible(not is_video_mode)
+        self.exr_card.setVisible(not is_video_mode and self.image_format_combo.currentText() == "EXR")
+        self.jpeg_card.setVisible(not is_video_mode and self.image_format_combo.currentText() == "JPEG")
+        self.png_card.setVisible(not is_video_mode and self.image_format_combo.currentText() == "PNG")
+
+        self.image_format_combo.setEnabled(not is_video_mode)
+        self.bit_depth_combo.setEnabled(not is_video_mode)
+        self.compression_combo.setEnabled(not is_video_mode)
+        self.jpeg_quality_slider.setEnabled(not is_video_mode)
+        self.mipmap_check.setEnabled(not is_video_mode)
+        self.tile_size_combo.setEnabled(not is_video_mode)
+
+        if is_video_mode:
+            self.output_colorspace_combo.setCurrentText("sRGB - Display")
+            self.image_suffix_edit.setPlaceholderText("_video")
+        else:
+            self.image_suffix_edit.setPlaceholderText("Auto (output colorspace)")
+
+        self.update_image_options(self.image_format_combo.currentText())
     
     def update_image_options(self, format_text: str):
         """Update visible options based on selected format."""
+        if self.image_output_mode_combo.currentText() == "Video (Sequence -> MP4)":
+            self.exr_card.setVisible(False)
+            self.jpeg_card.setVisible(False)
+            self.png_card.setVisible(False)
+            self.bit_depth_combo.clear()
+            self.bit_depth_combo.addItems(["8-bit", "16-bit Integer", "16-bit Half Float", "32-bit Float"])
+            return
+
         is_exr = format_text == "EXR"
         is_jpeg = format_text == "JPEG"
+        is_png = format_text == "PNG"
         
         self.exr_card.setVisible(is_exr)
         self.jpeg_card.setVisible(is_jpeg)
+        self.png_card.setVisible(is_png)
         
         # Update bit depth options
         self.bit_depth_combo.clear()
@@ -702,6 +1033,8 @@ class ConversionPanel(QWidget):
         elif is_jpeg:
             self.bit_depth_combo.addItems(["8-bit"])
             self.output_colorspace_combo.setCurrentText("sRGB - Display")
+        elif is_png:
+            self.bit_depth_combo.addItems(["8-bit", "16-bit Integer"])
         else:
             self.bit_depth_combo.addItems(["8-bit", "16-bit Integer"])
 
@@ -744,20 +1077,19 @@ class ConversionPanel(QWidget):
     
     def apply_preset(self, preset: str):
         """Apply a quick preset."""
-        if preset == "jpg_to_aces":
-            self.image_format_combo.setCurrentText("EXR")
-            self.input_colorspace_combo.setCurrentText("sRGB - Texture")
-            self.output_colorspace_combo.setCurrentText("ACEScg")
-            self.bit_depth_combo.setCurrentText("16-bit Half Float")
-        elif preset == "exr_to_srgb":
+        if preset == "exr_aces_to_jpg":
             self.image_format_combo.setCurrentText("JPEG")
             self.input_colorspace_combo.setCurrentText("ACEScg")
             self.output_colorspace_combo.setCurrentText("sRGB - Display")
-        elif preset == "tiff_to_aces":
-            self.image_format_combo.setCurrentText("EXR")
-            self.input_colorspace_combo.setCurrentText("sRGB - Texture")
-            self.output_colorspace_combo.setCurrentText("ACEScg")
-            self.bit_depth_combo.setCurrentText("16-bit Half Float")
+
+    def apply_video_quick_preset(self, preset: str):
+        """Apply quick presets for video sequence extraction workflows."""
+        if preset in {"mov_to_exr_aces", "mp4_to_exr_aces"}:
+            self.video_output_mode_combo.setCurrentText("Image Sequence")
+            self.sequence_format_combo.setCurrentText("EXR")
+            self.sequence_colorspace_combo.setCurrentText("ACEScg")
+            self.sequence_range_mode_combo.setCurrentText("Full Clip")
+            self.suffix_edit.setText("_acescg")
     
     def browse_output(self):
         """Browse for output folder (video)."""
@@ -792,7 +1124,11 @@ class ConversionPanel(QWidget):
     def get_settings(self) -> dict:
         """Get current conversion settings."""
         if self.mode == "video":
+            output_mode = self.video_output_mode_combo.currentText()
+            is_sequence = output_mode == "Image Sequence"
+            default_suffix = "_acescg" if (is_sequence and self.sequence_format_combo.currentText() == "EXR") else ("_frames" if is_sequence else "_converted")
             return {
+                "output_mode": output_mode,
                 "container": self.container_combo.currentText(),
                 "codec": self.codec_combo.currentText(),
                 "audio_codec": self.audio_codec_combo.currentText(),
@@ -803,11 +1139,20 @@ class ConversionPanel(QWidget):
                 "resolution": self.resolution_combo.currentText(),
                 "fps": self.fps_combo.currentText(),
                 "hw_accel": self.hw_accel_combo.currentText(),
+                "sequence_format": self.sequence_format_combo.currentText(),
+                "sequence_colorspace": self.sequence_colorspace_combo.currentText(),
+                "sequence_range_mode": self.sequence_range_mode_combo.currentText(),
+                "sequence_start_frame": self.sequence_start_frame_spin.value(),
+                "sequence_end_frame": self.sequence_end_frame_spin.value(),
+                "sequence_start_time": self.sequence_start_time_spin.value(),
+                "sequence_end_time": self.sequence_end_time_spin.value(),
+                "sequence_start_number": self.sequence_start_frame_spin.value(),
                 "output_path": self.output_path.text(),
-                "suffix": self.suffix_edit.text() or "_converted"
+                "suffix": self.suffix_edit.text() or default_suffix
             }
         else:
             return {
+                "image_output_mode": self.image_output_mode_combo.currentText(),
                 "format": self.image_format_combo.currentText(),
                 "bit_depth": self.bit_depth_combo.currentText(),
                 "compression": self.compression_combo.currentText(),
@@ -819,6 +1164,13 @@ class ConversionPanel(QWidget):
                 "mipmap": self.mipmap_check.isChecked() if hasattr(self, 'mipmap_check') else False,
                 "tile_size": self.tile_size_combo.currentText() if hasattr(self, 'tile_size_combo') else "Scanline",
                 "jpeg_quality": self.jpeg_quality_slider.value() if hasattr(self, 'jpeg_quality_slider') else 95,
+                "sequence_video_fps": self.sequence_video_fps_combo.currentText() if hasattr(self, "sequence_video_fps_combo") else "24",
+                "sequence_video_codec": self.sequence_video_codec_combo.currentText() if hasattr(self, "sequence_video_codec_combo") else "H.264 (libx264)",
+                "sequence_video_preset": self.sequence_video_preset_combo.currentText() if hasattr(self, "sequence_video_preset_combo") else "medium",
+                "sequence_video_crf": self.sequence_video_crf_slider.value() if hasattr(self, "sequence_video_crf_slider") else 18,
+                "png_hdr_tagging": self.png_hdr_check.isChecked() if hasattr(self, "png_hdr_check") else False,
+                "png_hdr_preset": self.png_hdr_preset_combo.currentText() if hasattr(self, "png_hdr_preset_combo") else "",
+                "png_strip_conflicts": self.png_strip_conflicts_check.isChecked() if hasattr(self, "png_strip_conflicts_check") else True,
                 "output_path": self.image_output_path.text(),
                 "suffix": self.image_suffix_edit.text().strip()
             }
