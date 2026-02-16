@@ -169,7 +169,7 @@ class MainWindow(QMainWindow):
         
         self.setWindowTitle("Multi-Converter")
         self.setMinimumSize(1100, 750)
-        self.resize(1300, 850)
+        self.resize(1300, 1190)
         
         # Apply modern stylesheet
         self._apply_modern_style()
