@@ -7,8 +7,14 @@ import re
 import shutil
 import subprocess
 import importlib
+import platform
+import stat
 import sys
+import tarfile
+import tempfile
 import time
+import urllib.request
+import zipfile
 from pathlib import Path
 
 from PyQt6.QtWidgets import (
@@ -1275,6 +1281,9 @@ class MainWindow(QMainWindow):
 
 class SettingsDialog(QDialog):
     """Application settings dialog."""
+    TOOLS_ROOT = Path.home() / ".config" / "multi-converter" / "tools"
+    FFMPEG_INSTALL_DIR = TOOLS_ROOT / "ffmpeg-auto"
+    DOWNLOAD_USER_AGENT = "Multi-Converter/0.1"
 
     def __init__(self, color_settings: dict, tool_paths: dict, parent=None):
         super().__init__(parent)
@@ -1451,12 +1460,25 @@ class SettingsDialog(QDialog):
             label_width=150,
         )
 
+        tools_row = QHBoxLayout()
+        tools_row.setContentsMargins(0, 2, 0, 0)
+        tools_row.setSpacing(8)
+
+        self.download_ffmpeg_btn = QPushButton("Download FFmpeg + FFprobe")
+        self.download_ffmpeg_btn.clicked.connect(self._download_ffmpeg_bundle)
+        tools_row.addWidget(self.download_ffmpeg_btn)
+
+        tools_hint = QLabel(f"Portable install in {self.FFMPEG_INSTALL_DIR}")
+        tools_hint.setObjectName("sectionHint")
+        tools_row.addWidget(tools_hint, 1)
+        tool_layout.addLayout(tools_row)
+
         refresh_row = QHBoxLayout()
         refresh_row.setContentsMargins(0, 2, 0, 0)
         refresh_row.addStretch()
-        refresh_btn = QPushButton("Recheck Availability")
-        refresh_btn.clicked.connect(self.update_tool_statuses)
-        refresh_row.addWidget(refresh_btn)
+        self.refresh_tools_btn = QPushButton("Recheck Availability")
+        self.refresh_tools_btn.clicked.connect(self.update_tool_statuses)
+        refresh_row.addWidget(self.refresh_tools_btn)
         tool_layout.addLayout(refresh_row)
 
         content_layout.addWidget(tool_frame)
@@ -1693,6 +1715,224 @@ class SettingsDialog(QDialog):
         folder = QFileDialog.getExistingDirectory(self, "Select OpenImageIO Module Folder")
         if folder:
             self.oiio_path_edit.setText(folder)
+
+    def _get_ffmpeg_download_plan(self) -> dict:
+        """Return download plan for current OS/arch."""
+        os_name = sys.platform
+        machine = platform.machine().lower()
+        is_x64 = machine in {"x86_64", "amd64"}
+
+        if os_name.startswith("win"):
+            if not is_x64:
+                raise RuntimeError("Automatic FFmpeg download currently supports 64-bit Windows only.")
+            return {
+                "mode": "archive",
+                "url": "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip",
+                "archive_name": "ffmpeg-release-essentials.zip",
+                "ffmpeg_names": ["ffmpeg.exe"],
+                "ffprobe_names": ["ffprobe.exe"],
+            }
+
+        if os_name.startswith("linux"):
+            if not is_x64:
+                raise RuntimeError("Automatic FFmpeg download currently supports x86_64 Linux only.")
+            return {
+                "mode": "archive",
+                "url": "https://johnvansickle.com/ffmpeg/releases/ffmpeg-release-amd64-static.tar.xz",
+                "archive_name": "ffmpeg-release-amd64-static.tar.xz",
+                "ffmpeg_names": ["ffmpeg"],
+                "ffprobe_names": ["ffprobe"],
+            }
+
+        if os_name == "darwin":
+            return {
+                "mode": "split_zip",
+                "items": [
+                    {"label": "FFmpeg", "url": "https://evermeet.cx/ffmpeg/getrelease/ffmpeg/zip", "names": ["ffmpeg"]},
+                    {"label": "FFprobe", "url": "https://evermeet.cx/ffmpeg/getrelease/ffprobe/zip", "names": ["ffprobe"]},
+                ],
+            }
+
+        raise RuntimeError(f"Automatic FFmpeg download is not supported on this platform ({os_name}).")
+
+    def _download_to_file(self, url: str, destination: Path, stage_label: str):
+        """Download a URL to a local file while updating UI status."""
+        request = urllib.request.Request(url, headers={"User-Agent": self.DOWNLOAD_USER_AGENT})
+        chunk_size = 1024 * 256
+
+        with urllib.request.urlopen(request, timeout=60) as response:
+            total_header = response.headers.get("Content-Length", "")
+            total_bytes = int(total_header) if total_header.isdigit() else 0
+            downloaded_bytes = 0
+
+            with open(destination, "wb") as output_file:
+                while True:
+                    chunk = response.read(chunk_size)
+                    if not chunk:
+                        break
+                    output_file.write(chunk)
+                    downloaded_bytes += len(chunk)
+
+                    if total_bytes > 0:
+                        progress = min(100.0, (downloaded_bytes / total_bytes) * 100.0)
+                        self.ffmpeg_status_label.setText(f"{stage_label} ({progress:.0f}%)")
+                    else:
+                        downloaded_mb = downloaded_bytes / (1024 * 1024)
+                        self.ffmpeg_status_label.setText(f"{stage_label} ({downloaded_mb:.1f} MB)")
+                    QApplication.processEvents()
+
+    def _safe_extract_zip(self, archive_path: Path, destination: Path):
+        """Extract a ZIP archive with path traversal protection."""
+        destination.mkdir(parents=True, exist_ok=True)
+        destination_root = destination.resolve()
+        with zipfile.ZipFile(archive_path) as zip_file:
+            for member in zip_file.infolist():
+                member_path = (destination / member.filename).resolve()
+                if not member_path.is_relative_to(destination_root):
+                    raise RuntimeError("Invalid archive contents.")
+            zip_file.extractall(destination)
+
+    def _safe_extract_tar(self, archive_path: Path, destination: Path):
+        """Extract a TAR archive with path traversal protection."""
+        destination.mkdir(parents=True, exist_ok=True)
+        destination_root = destination.resolve()
+        with tarfile.open(archive_path, "r:*") as tar_file:
+            for member in tar_file.getmembers():
+                member_path = (destination / member.name).resolve()
+                if not member_path.is_relative_to(destination_root):
+                    raise RuntimeError("Invalid archive contents.")
+            tar_file.extractall(destination)
+
+    def _extract_archive(self, archive_path: Path, destination: Path):
+        """Extract ZIP/TAR archives."""
+        archive_name = archive_path.name.lower()
+        if archive_name.endswith(".zip"):
+            self._safe_extract_zip(archive_path, destination)
+            return
+        if archive_name.endswith((".tar", ".tar.gz", ".tgz", ".tar.xz", ".txz", ".tar.bz2")):
+            self._safe_extract_tar(archive_path, destination)
+            return
+        raise RuntimeError(f"Unsupported archive format: {archive_path.name}")
+
+    @staticmethod
+    def _find_binary_file(search_root: Path, candidate_names: list[str]) -> Path | None:
+        """Find a binary by filename, case-insensitive."""
+        lower_names = {name.lower() for name in candidate_names}
+        for path in search_root.rglob("*"):
+            if path.is_file() and path.name.lower() in lower_names:
+                return path
+        return None
+
+    @staticmethod
+    def _make_executable(path: Path):
+        """Ensure binary is executable on non-Windows systems."""
+        if os.name == "nt":
+            return
+        mode = path.stat().st_mode
+        path.chmod(mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+    def _install_ffmpeg_toolchain(self) -> tuple[Path, Path]:
+        """Download and install FFmpeg + FFprobe into the app tools directory."""
+        plan = self._get_ffmpeg_download_plan()
+        install_dir = self.FFMPEG_INSTALL_DIR
+        bin_dir = install_dir / "bin"
+
+        if install_dir.exists():
+            shutil.rmtree(install_dir, ignore_errors=True)
+        bin_dir.mkdir(parents=True, exist_ok=True)
+
+        ffmpeg_src = None
+        ffprobe_src = None
+
+        with tempfile.TemporaryDirectory(prefix="multi_converter_ffmpeg_") as tmp_dir_str:
+            tmp_dir = Path(tmp_dir_str)
+            extracted_root = tmp_dir / "extracted"
+            extracted_root.mkdir(parents=True, exist_ok=True)
+
+            if plan["mode"] == "archive":
+                archive_path = tmp_dir / plan["archive_name"]
+                self._download_to_file(plan["url"], archive_path, "Downloading FFmpeg package")
+                self.ffmpeg_status_label.setText("Extracting package...")
+                QApplication.processEvents()
+                self._extract_archive(archive_path, extracted_root)
+                ffmpeg_src = self._find_binary_file(extracted_root, plan["ffmpeg_names"])
+                ffprobe_src = self._find_binary_file(extracted_root, plan["ffprobe_names"])
+            else:
+                for index, item in enumerate(plan["items"], start=1):
+                    archive_path = tmp_dir / f"tool_{index}.zip"
+                    self._download_to_file(item["url"], archive_path, f"Downloading {item['label']}")
+                    item_extract_dir = extracted_root / item["label"].lower()
+                    item_extract_dir.mkdir(parents=True, exist_ok=True)
+                    self.ffmpeg_status_label.setText(f"Extracting {item['label']}...")
+                    QApplication.processEvents()
+                    self._extract_archive(archive_path, item_extract_dir)
+                    candidate = self._find_binary_file(item_extract_dir, item["names"])
+                    if item["label"] == "FFmpeg":
+                        ffmpeg_src = candidate
+                    elif item["label"] == "FFprobe":
+                        ffprobe_src = candidate
+
+            if not ffmpeg_src or not ffprobe_src:
+                raise RuntimeError("Downloaded package did not contain FFmpeg and FFprobe binaries.")
+
+            ffmpeg_name = "ffmpeg.exe" if os.name == "nt" else "ffmpeg"
+            ffprobe_name = "ffprobe.exe" if os.name == "nt" else "ffprobe"
+            ffmpeg_dst = bin_dir / ffmpeg_name
+            ffprobe_dst = bin_dir / ffprobe_name
+
+            shutil.copy2(ffmpeg_src, ffmpeg_dst)
+            shutil.copy2(ffprobe_src, ffprobe_dst)
+            self._make_executable(ffmpeg_dst)
+            self._make_executable(ffprobe_dst)
+            return ffmpeg_dst, ffprobe_dst
+
+    def _download_ffmpeg_bundle(self):
+        """Download portable FFmpeg and update path fields."""
+        reply = QMessageBox.question(
+            self,
+            "Download FFmpeg",
+            "Download portable FFmpeg + FFprobe into your user config folder?\n\n"
+            f"Location: {self.FFMPEG_INSTALL_DIR}\n\n"
+            "This keeps binaries out of the final packaged app.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.Yes,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+
+        self.download_ffmpeg_btn.setEnabled(False)
+        self.refresh_tools_btn.setEnabled(False)
+        self.download_ffmpeg_btn.setText("Downloading...")
+        self.ffmpeg_status_dot.setStyleSheet("color: #f59e0b; font-size: 14px;")
+        self.ffmpeg_status_label.setText("Preparing download...")
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        QApplication.processEvents()
+
+        try:
+            ffmpeg_path, ffprobe_path = self._install_ffmpeg_toolchain()
+            self._tool_paths["ffprobe_path"] = str(ffprobe_path)
+            self.ffmpeg_path_edit.setText(str(ffmpeg_path))
+            self.ffmpeg_status_label.setText("Installed")
+            self.update_tool_statuses()
+            QMessageBox.information(
+                self,
+                "FFmpeg Installed",
+                "FFmpeg and FFprobe were downloaded successfully and wired into Settings.",
+            )
+        except Exception as exc:
+            self.ffmpeg_status_dot.setStyleSheet("color: #ef4444; font-size: 14px;")
+            self.ffmpeg_status_label.setText("Download failed")
+            QMessageBox.critical(
+                self,
+                "Download Failed",
+                f"Could not download/install FFmpeg:\n{exc}",
+            )
+        finally:
+            QApplication.restoreOverrideCursor()
+            self.download_ffmpeg_btn.setEnabled(True)
+            self.refresh_tools_btn.setEnabled(True)
+            self.download_ffmpeg_btn.setText("Download FFmpeg + FFprobe")
+            self.update_tool_statuses()
 
     def get_settings(self) -> dict:
         def split_csv(value: str) -> list:
