@@ -19,6 +19,10 @@ import urllib.error
 import zipfile
 from pathlib import Path
 
+# Import converters before PyQt6 to avoid OCIO/Qt native import-order crash on Windows.
+from ..converters.video_converter import VideoConverter
+from ..converters.image_converter import ImageConverter
+
 from PyQt6.QtWidgets import (
     QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, 
     QTabWidget, QStatusBar, QSplitter, QMenuBar,
@@ -34,8 +38,6 @@ from PyQt6.QtGui import QAction, QMouseEvent, QDesktopServices, QColor, QBrush
 from .drop_area import DropArea
 from .conversion_panel import ConversionPanel
 
-from ..converters.video_converter import VideoConverter
-from ..converters.image_converter import ImageConverter
 from ..core.job_queue import JobQueue, JobType, JobStatus
 from ..core.logger import get_logger, get_log_path
 from ..core.color_detection import ColorSpaceDetector, DEFAULT_COLOR_DETECTION_SETTINGS

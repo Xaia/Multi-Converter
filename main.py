@@ -2,10 +2,11 @@
 Multi-Converter - Main Entry Point
 """
 import sys
+from src.ui.main_window import MainWindow
 from PyQt6.QtWidgets import QApplication
 from PyQt6.QtCore import Qt
 from PyQt6.QtGui import QPalette, QColor
-from src.ui.main_window import MainWindow
+
 
 
 def setup_dark_theme(app: QApplication):
