@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Optional, Callable
 from dataclasses import dataclass
 
+from ..core.process_utils import build_external_tool_env, windows_creation_flags
 
 @dataclass
 class VideoSettings:
@@ -105,7 +106,16 @@ class VideoConverter:
         ]
         
         try:
-            result = subprocess.run(cmd, capture_output=True, text=True, check=True)
+            result = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=True,
+                env=build_external_tool_env(),
+                creationflags=windows_creation_flags(),
+            )
             return json.loads(result.stdout)
         except (subprocess.CalledProcessError, json.JSONDecodeError) as e:
             return {"error": str(e)}
@@ -450,7 +460,11 @@ class VideoConverter:
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.PIPE,
                 universal_newlines=True,
+                encoding="utf-8",
+                errors="replace",
                 bufsize=1,
+                env=build_external_tool_env(),
+                creationflags=windows_creation_flags(),
             )
 
             for line in process.stderr:
@@ -692,7 +706,12 @@ class VideoConverter:
         try:
             result = subprocess.run(
                 [self.ffmpeg_path, "-encoders"],
-                capture_output=True, text=True
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                env=build_external_tool_env(),
+                creationflags=windows_creation_flags(),
             )
             output = result.stdout
             
@@ -729,7 +748,13 @@ class VideoConverter:
                     "-c:v", encoder,
                     "-f", "null", "-"
                 ],
-                capture_output=True, text=True, timeout=15
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=15,
+                env=build_external_tool_env(),
+                creationflags=windows_creation_flags(),
             )
             return result.returncode == 0
         except Exception:
@@ -747,7 +772,12 @@ class VideoConverter:
             # Check hardware acceleration methods
             result = subprocess.run(
                 [self.ffmpeg_path, "-hwaccels"],
-                capture_output=True, text=True
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                env=build_external_tool_env(),
+                creationflags=windows_creation_flags(),
             )
             if result.returncode == 0:
                 lines = result.stdout.strip().split('\n')
@@ -757,7 +787,12 @@ class VideoConverter:
             # Check encoders
             result = subprocess.run(
                 [self.ffmpeg_path, "-encoders"],
-                capture_output=True, text=True
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                env=build_external_tool_env(),
+                creationflags=windows_creation_flags(),
             )
             if result.returncode == 0:
                 output = result.stdout
@@ -773,7 +808,12 @@ class VideoConverter:
             # Check decoders
             result = subprocess.run(
                 [self.ffmpeg_path, "-decoders"],
-                capture_output=True, text=True
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                env=build_external_tool_env(),
+                creationflags=windows_creation_flags(),
             )
             if result.returncode == 0:
                 output = result.stdout

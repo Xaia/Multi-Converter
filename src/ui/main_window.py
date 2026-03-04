@@ -41,6 +41,7 @@ from .conversion_panel import ConversionPanel
 from ..core.job_queue import JobQueue, JobType, JobStatus
 from ..core.logger import get_logger, get_log_path
 from ..core.color_detection import ColorSpaceDetector, DEFAULT_COLOR_DETECTION_SETTINGS
+from ..core.process_utils import build_external_tool_env, windows_creation_flags
 
 class DraggableTitleBar(QWidget):
     """Custom draggable title bar for borderless window - Wayland compatible."""
@@ -1014,7 +1015,7 @@ class MainWindow(QMainWindow):
             except Exception as exc:
                 errors.append(f"Output folder is not writable: {exc}")
 
-        ffmpeg_candidate = settings.get("ffmpeg_path") or self.video_converter.ffmpeg_path or "ffmpeg"
+        ffmpeg_candidate = (settings.get("ffmpeg_path") or self.video_converter.ffmpeg_path or "ffmpeg").strip().strip("\"'")
         needs_ffmpeg = (
             job_type == JobType.VIDEO
             or settings.get("image_output_mode") == "Video (Sequence -> MP4)"
@@ -1024,8 +1025,9 @@ class MainWindow(QMainWindow):
                 check = subprocess.run(
                     [ffmpeg_candidate, "-version"],
                     capture_output=True,
-                    text=True,
-                    timeout=4,
+                    timeout=8,
+                    env=build_external_tool_env(),
+                    creationflags=windows_creation_flags(),
                 )
                 if check.returncode != 0:
                     errors.append("FFmpeg is not available or executable.")
@@ -2228,14 +2230,18 @@ class MainWindow(QMainWindow):
         conversion = self.app_settings.get("conversion", {})
         diagnostics = self.app_settings.get("diagnostics", {})
 
-        ffmpeg_bin = tool_paths.get("ffmpeg_path") or self.video_converter.ffmpeg_path or "ffmpeg"
+        ffmpeg_bin = (tool_paths.get("ffmpeg_path") or self.video_converter.ffmpeg_path or "ffmpeg").strip().strip("\"'")
         ffmpeg_version = "Unavailable"
         try:
             result = subprocess.run(
                 [ffmpeg_bin, "-version"],
                 capture_output=True,
                 text=True,
-                timeout=4,
+                encoding="utf-8",
+                errors="replace",
+                timeout=8,
+                env=build_external_tool_env(),
+                creationflags=windows_creation_flags(),
             )
             if result.returncode == 0 and result.stdout:
                 ffmpeg_version = result.stdout.splitlines()[0].strip()
@@ -2753,20 +2759,27 @@ class SettingsDialog(QDialog):
         text_label.setStyleSheet(f"color: {'#86efac' if ok else '#fca5a5'}; font-size: 11px;")
 
     def _check_ffmpeg(self, value: str) -> tuple[bool, str]:
-        candidate = value.strip() or (shutil.which("ffmpeg") or "")
+        entered = value.strip().strip("\"'")
+        candidate = entered or (shutil.which("ffmpeg") or "")
         if not candidate:
+            return False, "Not found"
+
+        if entered and ("/" in entered or "\\" in entered) and not Path(entered).exists():
             return False, "Not found"
 
         try:
             result = subprocess.run(
                 [candidate, "-version"],
                 capture_output=True,
-                text=True,
-                timeout=4,
+                timeout=8,
+                env=build_external_tool_env(),
+                creationflags=windows_creation_flags(),
             )
             if result.returncode != 0:
-                return False, "Not executable"
+                return False, "Launch failed"
             return True, "Available"
+        except subprocess.TimeoutExpired:
+            return False, "Timeout"
         except Exception:
             return False, "Not executable"
 

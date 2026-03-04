@@ -31,6 +31,7 @@ import numpy as np
 
 from ..core.logger import get_logger
 from ..core.color_detection import ColorSpaceDetector
+from ..core.process_utils import build_external_tool_env, windows_creation_flags
 
 logger = get_logger(__name__)
 
@@ -841,7 +842,11 @@ class ImageConverter:
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.PIPE,
                 universal_newlines=True,
+                encoding="utf-8",
+                errors="replace",
                 bufsize=1,
+                env=build_external_tool_env(),
+                creationflags=windows_creation_flags(),
             )
 
             stderr_output = []
