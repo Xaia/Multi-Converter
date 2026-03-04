@@ -290,22 +290,29 @@ class ImageConverter:
             was_half = pixels.dtype == np.float16
             if was_half:
                 pixels = pixels.astype(np.float32)
-            
+
+            # OCIO Python bindings require row-major contiguous memory.
+            if not pixels.flags.c_contiguous:
+                pixels = np.ascontiguousarray(pixels)
+
             # Apply transform
             if pixels.ndim == 3:
                 # RGB or RGBA image
                 height, width, channels = pixels.shape
-                
+
                 # OCIO expects RGB(A), handle accordingly
                 if channels >= 3:
-                    # Process RGB channels
-                    img_flat = pixels.reshape(-1, channels)
-                    cpu_processor.applyRGBA(img_flat) if channels == 4 else cpu_processor.applyRGB(img_flat[:, :3])
+                    img_flat = np.ascontiguousarray(pixels.reshape(-1, channels))
                     if channels == 3:
-                        pixels = img_flat.reshape(height, width, channels)
+                        cpu_processor.applyRGB(img_flat)
+                    elif channels == 4:
+                        cpu_processor.applyRGBA(img_flat)
                     else:
-                        img_flat[:, :3] = img_flat[:, :3]
-                        pixels = img_flat.reshape(height, width, channels)
+                        # Process first RGB triplet and keep extra channels unchanged.
+                        rgb = np.ascontiguousarray(img_flat[:, :3])
+                        cpu_processor.applyRGB(rgb)
+                        img_flat[:, :3] = rgb
+                    pixels = img_flat.reshape(height, width, channels)
             
             if was_half:
                 pixels = pixels.astype(np.float16)

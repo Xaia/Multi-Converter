@@ -1,6 +1,7 @@
 param(
     [string]$VenvPython = ".\.venv\Scripts\python.exe",
-    [string]$AppName = "Multi-Converter"
+    [string]$AppName = "Multi-Converter",
+    [switch]$SkipInstallBuildDeps
 )
 
 $ErrorActionPreference = "Stop"
@@ -9,7 +10,22 @@ if (!(Test-Path $VenvPython)) {
     throw "Python executable not found at '$VenvPython'."
 }
 
-$pyiFile = ".\.venv\Lib\site-packages\PyInstaller\building\build_main.py"
+$venvScriptsDir = Split-Path -Parent (Resolve-Path $VenvPython)
+$venvRoot = Split-Path -Parent $venvScriptsDir
+
+if (-not $SkipInstallBuildDeps) {
+    & $VenvPython -m pip install -r requirements.txt pyinstaller
+    if ($LASTEXITCODE -ne 0) {
+        throw "Dependency installation failed."
+    }
+}
+
+& $VenvPython -c "import PyOpenColorIO as ocio; print(ocio.__version__)"
+if ($LASTEXITCODE -ne 0) {
+    throw "PyOpenColorIO import failed in '$VenvPython'. Install 'opencolorio' first."
+}
+
+$pyiFile = Join-Path $venvRoot "Lib\site-packages\PyInstaller\building\build_main.py"
 if (!(Test-Path $pyiFile)) {
     throw "PyInstaller build_main.py not found at '$pyiFile'."
 }

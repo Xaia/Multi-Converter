@@ -6,4 +6,4 @@ numpy>=1.24.0
 pyperclip>=1.8.0
 
 OpenImageIO>=2.5.11.0
-PyOpenColorIO>=2.3.0
+opencolorio>=2.3.0
