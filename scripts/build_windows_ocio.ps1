@@ -1,6 +1,7 @@
 param(
     [string]$VenvPython = ".\.venv\Scripts\python.exe",
     [string]$AppName = "Multi-Converter",
+    [string]$DistPath = ".\dist",
     [switch]$SkipInstallBuildDeps
 )
 
@@ -39,15 +40,19 @@ $iconIco = "__app_icon.ico"
 $specText = @"
 # -*- mode: python ; coding: utf-8 -*-
 
+import os
 from PyInstaller.utils.hooks import collect_all
 
 pyocio_datas, pyocio_binaries, pyocio_hiddenimports = collect_all('PyOpenColorIO')
+bundled_ocio_datas = []
+if os.path.isdir('assets/ocio'):
+    bundled_ocio_datas.append(('assets/ocio', 'assets/ocio'))
 
 a = Analysis(
     ['main.py'],
     pathex=[],
     binaries=pyocio_binaries,
-    datas=pyocio_datas,
+    datas=pyocio_datas + bundled_ocio_datas,
     hiddenimports=pyocio_hiddenimports,
     hookspath=[],
     hooksconfig={},
@@ -117,7 +122,7 @@ import_packages = qt_packages + other_packages
     $txt = $txt.Replace($needle, $replace.Trim())
     Set-Content -Path $pyiFile -Value $txt -Encoding UTF8
 
-    & $VenvPython -m PyInstaller --noconfirm --clean $spec
+    & $VenvPython -m PyInstaller --noconfirm --clean --distpath $DistPath $spec
 }
 finally {
     if (Test-Path $backup) {

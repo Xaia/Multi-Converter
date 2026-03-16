@@ -655,6 +655,14 @@ class ConversionPanel(QWidget):
             "sRGB - Texture",
             "Linear Rec.709 (sRGB)",
             "sRGB - Display",
+            "Rec.1886 Rec.709 - Display",
+            "Rec.1886 Rec.2020 - Display",
+            "Rec.2100-HLG - Display",
+            "Rec.2100-PQ - Display",
+            "ST2084-P3-D65 - Display",
+            "P3-D60 - Display",
+            "P3-D65 - Display",
+            "P3-DCI - Display",
             "Raw (No Conversion)"
         ])
         color_card.add_row("Output Space", self.output_colorspace_combo)
@@ -662,7 +670,7 @@ class ConversionPanel(QWidget):
         self.ocio_config_combo = QComboBox()
         self.ocio_config_combo.setStyleSheet(self.COMBO_STYLE)
         self.ocio_config_combo.addItems([
-            "ACES 1.3 (System Default)",
+            "Bundled (App Default)",
             "Custom..."
         ])
         self.ocio_config_combo.currentTextChanged.connect(self.update_ocio_config_visibility)

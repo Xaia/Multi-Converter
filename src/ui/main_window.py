@@ -41,6 +41,7 @@ from .conversion_panel import ConversionPanel
 from ..core.job_queue import JobQueue, JobType, JobStatus
 from ..core.logger import get_logger, get_log_path
 from ..core.color_detection import ColorSpaceDetector, DEFAULT_COLOR_DETECTION_SETTINGS
+from ..core.ocio_defaults import get_bundled_ocio_config_path
 from ..core.process_utils import build_external_tool_env, windows_creation_flags
 
 class DraggableTitleBar(QWidget):
@@ -1186,9 +1187,13 @@ class MainWindow(QMainWindow):
             settings["colorspace_overrides"] = self.drop_area.get_colorspace_overrides()
             if not settings.get("oiio_python_path"):
                 settings["oiio_python_path"] = tool_paths.get("oiio_python_path", "")
-            if settings.get("ocio_config") != "Custom..." and tool_paths.get("ocio_config_path"):
+            use_custom_ocio = bool(tool_paths.get("use_custom_ocio", False))
+            if use_custom_ocio and settings.get("ocio_config") != "Custom..." and tool_paths.get("ocio_config_path"):
                 settings["ocio_config"] = "Custom..."
                 settings["ocio_config_path"] = tool_paths.get("ocio_config_path", "")
+            elif not use_custom_ocio and settings.get("ocio_config") == "Custom...":
+                settings["ocio_config"] = "Bundled (App Default)"
+                settings["ocio_config_path"] = ""
             settings["ffmpeg_path"] = tool_paths.get("ffmpeg_path") or self.video_converter.ffmpeg_path
             job_type = JobType.IMAGE
 
@@ -1513,6 +1518,7 @@ class MainWindow(QMainWindow):
                 "ffmpeg_path": "",
                 "ffprobe_path": "",
                 "ocio_config_path": "",
+                "use_custom_ocio": False,
                 "oiio_python_path": "",
             },
             "conversion": {
@@ -1540,6 +1546,12 @@ class MainWindow(QMainWindow):
                     **defaults["tool_paths"],
                     **data.get("tool_paths", {}),
                 }
+                if (
+                    "use_custom_ocio" not in data.get("tool_paths", {})
+                    and defaults["tool_paths"].get("ocio_config_path")
+                ):
+                    # Backward compatibility for pre-toggle settings.
+                    defaults["tool_paths"]["use_custom_ocio"] = True
                 defaults["conversion"] = {
                     **defaults["conversion"],
                     **data.get("conversion", {}),
@@ -1582,9 +1594,20 @@ class MainWindow(QMainWindow):
             self.video_converter.ffprobe_path = "ffprobe"
 
         ocio_config_path = tool_paths.get("ocio_config_path", "").strip()
-        if ocio_config_path and Path(ocio_config_path).exists():
+        use_custom_ocio = bool(tool_paths.get("use_custom_ocio", False))
+        if not use_custom_ocio and ocio_config_path:
+            # Backward compatibility with older settings files.
+            use_custom_ocio = True
+
+        if use_custom_ocio and ocio_config_path and Path(ocio_config_path).exists():
             os.environ["OCIO"] = ocio_config_path
-            self.image_converter._init_ocio()
+        else:
+            bundled_ocio = get_bundled_ocio_config_path()
+            if bundled_ocio is not None:
+                os.environ["OCIO"] = str(bundled_ocio)
+            elif use_custom_ocio and ocio_config_path:
+                self._logger.warning("Custom OCIO config not found: %s", ocio_config_path)
+        self.image_converter._init_ocio()
 
         self._refresh_video_sequence_frame_defaults()
 
@@ -1759,7 +1782,10 @@ class MainWindow(QMainWindow):
         if "output_colorspace" in settings:
             panel.output_colorspace_combo.setCurrentText(settings["output_colorspace"])
         if "ocio_config" in settings:
-            panel.ocio_config_combo.setCurrentText(settings["ocio_config"])
+            ocio_config_name = settings["ocio_config"]
+            if ocio_config_name == "ACES 1.3 (System Default)":
+                ocio_config_name = "Bundled (App Default)"
+            panel.ocio_config_combo.setCurrentText(ocio_config_name)
         if "ocio_config_path" in settings and hasattr(panel, "ocio_config_path"):
             panel.ocio_config_path.setText(settings["ocio_config_path"])
             if settings.get("ocio_config_path"):
@@ -2248,6 +2274,16 @@ class MainWindow(QMainWindow):
         except Exception:
             pass
 
+        use_custom_ocio = bool(tool_paths.get("use_custom_ocio", False))
+        ocio_custom_path = tool_paths.get("ocio_config_path", "").strip()
+        bundled_ocio = get_bundled_ocio_config_path()
+        if use_custom_ocio and ocio_custom_path:
+            ocio_path_display = ocio_custom_path
+        elif bundled_ocio is not None:
+            ocio_path_display = str(bundled_ocio)
+        else:
+            ocio_path_display = "(system/default)"
+
         queue_stats = self.job_queue.get_stats()
         lines = [
             "Multi-Converter Diagnostics",
@@ -2259,7 +2295,7 @@ class MainWindow(QMainWindow):
             "Tools",
             f"FFmpeg Path: {ffmpeg_bin}",
             f"FFprobe Path: {self.video_converter.ffprobe_path}",
-            f"OCIO Path: {tool_paths.get('ocio_config_path', '') or '(system/default)'}",
+            f"OCIO Path: {ocio_path_display}",
             f"OIIO Path: {tool_paths.get('oiio_python_path', '') or '(python env)'}",
             f"FFmpeg Version: {ffmpeg_version}",
             "",
@@ -2307,6 +2343,9 @@ class SettingsDialog(QDialog):
         self.setMinimumSize(900, 740)
         self._color_settings = color_settings.copy()
         self._tool_paths = tool_paths.copy()
+        if "use_custom_ocio" not in self._tool_paths:
+            self._tool_paths["use_custom_ocio"] = bool(self._tool_paths.get("ocio_config_path"))
+        self._bundled_ocio_path = get_bundled_ocio_config_path()
         self._conversion_settings = (conversion_settings or {}).copy()
         self._diagnostics_settings = (diagnostics_settings or {}).copy()
         self._build_ui()
@@ -2460,6 +2499,7 @@ class SettingsDialog(QDialog):
 
         (
             self.ffmpeg_path_edit,
+            self.ffmpeg_browse_btn,
             self.ffmpeg_status_dot,
             self.ffmpeg_status_label,
         ) = self._build_path_row(
@@ -2472,6 +2512,7 @@ class SettingsDialog(QDialog):
         )
         (
             self.ocio_path_edit,
+            self.ocio_browse_btn,
             self.ocio_status_dot,
             self.ocio_status_label,
         ) = self._build_path_row(
@@ -2484,6 +2525,7 @@ class SettingsDialog(QDialog):
         )
         (
             self.oiio_path_edit,
+            self.oiio_browse_btn,
             self.oiio_status_dot,
             self.oiio_status_label,
         ) = self._build_path_row(
@@ -2494,6 +2536,19 @@ class SettingsDialog(QDialog):
             self._browse_oiio_path,
             label_width=150,
         )
+
+        self.use_custom_ocio_check = QCheckBox("Use custom OCIO config")
+        self.use_custom_ocio_check.setChecked(bool(self._tool_paths.get("use_custom_ocio", False)))
+        tool_form.addRow(self._make_form_label("OCIO Mode", width=150), self.use_custom_ocio_check)
+
+        bundled_hint = (
+            f"Bundled default: {self._bundled_ocio_path}"
+            if self._bundled_ocio_path is not None
+            else "Bundled default config not found in app package."
+        )
+        self.ocio_default_hint = QLabel(bundled_hint)
+        self.ocio_default_hint.setObjectName("sectionHint")
+        tool_layout.addWidget(self.ocio_default_hint)
 
         tools_row = QHBoxLayout()
         tools_row.setContentsMargins(0, 2, 0, 0)
@@ -2699,6 +2754,8 @@ class SettingsDialog(QDialog):
         self.ffmpeg_path_edit.textChanged.connect(self.update_tool_statuses)
         self.ocio_path_edit.textChanged.connect(self.update_tool_statuses)
         self.oiio_path_edit.textChanged.connect(self.update_tool_statuses)
+        self.use_custom_ocio_check.toggled.connect(self._on_custom_ocio_toggled)
+        self._on_custom_ocio_toggled(self.use_custom_ocio_check.isChecked())
 
     def _new_form_layout(self) -> QFormLayout:
         """Create a consistent clean form layout."""
@@ -2751,7 +2808,7 @@ class SettingsDialog(QDialog):
         row_layout.addWidget(status_text)
 
         form_layout.addRow(self._make_form_label(label_text, width=label_width), row_widget)
-        return edit, status_dot, status_text
+        return edit, browse_btn, status_dot, status_text
 
     def _set_status(self, dot: QLabel, text_label: QLabel, ok: bool, message: str):
         dot.setStyleSheet(f"color: {'#22c55e' if ok else '#ef4444'}; font-size: 14px;")
@@ -2825,11 +2882,23 @@ class SettingsDialog(QDialog):
             if added_path and path in sys.path:
                 sys.path.remove(path)
 
+    def _on_custom_ocio_toggled(self, enabled: bool):
+        self.ocio_path_edit.setEnabled(enabled)
+        self.ocio_browse_btn.setEnabled(enabled)
+        self.update_tool_statuses()
+
     def update_tool_statuses(self):
         ffmpeg_ok, ffmpeg_msg = self._check_ffmpeg(self.ffmpeg_path_edit.text())
         self._set_status(self.ffmpeg_status_dot, self.ffmpeg_status_label, ffmpeg_ok, ffmpeg_msg)
 
-        ocio_ok, ocio_msg = self._check_ocio(self.ocio_path_edit.text())
+        ocio_value = self.ocio_path_edit.text() if self.use_custom_ocio_check.isChecked() else ""
+        ocio_ok, ocio_msg = self._check_ocio(ocio_value)
+        if (
+            not self.use_custom_ocio_check.isChecked()
+            and ocio_ok
+            and self._bundled_ocio_path is not None
+        ):
+            ocio_msg = "Bundled default"
         self._set_status(self.ocio_status_dot, self.ocio_status_label, ocio_ok, ocio_msg)
 
         oiio_ok, oiio_msg = self._check_oiio(self.oiio_path_edit.text())
@@ -2845,6 +2914,7 @@ class SettingsDialog(QDialog):
             self, "Select OCIO Config", "", "OCIO Config (*.ocio);;All Files (*)"
         )
         if path:
+            self.use_custom_ocio_check.setChecked(True)
             self.ocio_path_edit.setText(path)
 
     def _browse_oiio_path(self):
@@ -3078,11 +3148,15 @@ class SettingsDialog(QDialog):
         if ffprobe_path and not Path(ffprobe_path).exists():
             ffprobe_path = ""
 
+        use_custom_ocio = self.use_custom_ocio_check.isChecked()
+        ocio_path = self.ocio_path_edit.text().strip() if use_custom_ocio else ""
+
         return {
             "tool_paths": {
                 "ffmpeg_path": self.ffmpeg_path_edit.text().strip(),
                 "ffprobe_path": ffprobe_path,
-                "ocio_config_path": self.ocio_path_edit.text().strip(),
+                "ocio_config_path": ocio_path,
+                "use_custom_ocio": use_custom_ocio,
                 "oiio_python_path": self.oiio_path_edit.text().strip(),
             },
             "conversion": {

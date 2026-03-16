@@ -8,6 +8,8 @@ __pycache__/
 # Build artifacts
 build/
 dist/
+dist_*/
+dist-*/
 Multi-Converter.spec
 Multi-Converter-debug.spec
 __ocio_build__.spec

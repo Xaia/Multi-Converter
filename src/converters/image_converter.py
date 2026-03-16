@@ -31,6 +31,7 @@ import numpy as np
 
 from ..core.logger import get_logger
 from ..core.color_detection import ColorSpaceDetector
+from ..core.ocio_defaults import get_bundled_ocio_config_path
 from ..core.process_utils import build_external_tool_env, windows_creation_flags
 
 logger = get_logger(__name__)
@@ -45,7 +46,7 @@ class ImageSettings:
     compression: str = "ZIP"
     input_colorspace: str = "Auto-detect"
     output_colorspace: str = "ACEScg"
-    ocio_config: str = "ACES 1.3 (System Default)"
+    ocio_config: str = "Bundled (App Default)"
     mipmap: bool = False
     tile_size: str = "64x64"
     jpeg_quality: int = 95
@@ -100,6 +101,15 @@ class ImageConverter:
     COLORSPACES = [
         "sRGB - Texture",
         "Linear Rec.709 (sRGB)",
+        "sRGB - Display",
+        "Rec.1886 Rec.709 - Display",
+        "Rec.1886 Rec.2020 - Display",
+        "Rec.2100-HLG - Display",
+        "Rec.2100-PQ - Display",
+        "ST2084-P3-D65 - Display",
+        "P3-D60 - Display",
+        "P3-D65 - Display",
+        "P3-DCI - Display",
         "ACEScg",
         "ACES2065-1",
         "Raw",
@@ -109,7 +119,15 @@ class ImageConverter:
     OCIO_NAME_MAP = {
         "sRGB - Texture": ["Utility - sRGB - Texture", "srgb_texture"],
         "Linear Rec.709 (sRGB)": ["Utility - Linear - sRGB", "Utility - Linear - Rec.709", "lin_srgb"],
-        "sRGB - Display": ["Output - sRGB", "Output - Rec.709"],
+        "sRGB - Display": ["sRGB - Display", "Output - sRGB", "Output - Rec.709"],
+        "Rec.1886 Rec.709 - Display": ["Rec.1886 Rec.709 - Display", "Output - Rec.709"],
+        "Rec.1886 Rec.2020 - Display": ["Rec.1886 Rec.2020 - Display", "Output - Rec.2020"],
+        "Rec.2100-HLG - Display": ["Rec.2100-HLG - Display", "Output - Rec.2100 HLG", "Output - Rec.2100-HLG"],
+        "Rec.2100-PQ - Display": ["Rec.2100-PQ - Display", "Output - Rec.2100 PQ", "Output - Rec.2100-PQ"],
+        "ST2084-P3-D65 - Display": ["ST2084-P3-D65 - Display", "Output - ST2084-P3-D65", "Output - P3-D65 ST2084"],
+        "P3-D60 - Display": ["P3-D60 - Display", "Output - P3-D60"],
+        "P3-D65 - Display": ["P3-D65 - Display", "Output - P3-D65"],
+        "P3-DCI - Display": ["P3-DCI - Display", "Output - P3-DCI", "Output - DCI-P3"],
         "ACEScg": ["ACEScg", "ACES - ACEScg", "lin_ap1_scene"],
         "ACES2065-1": ["ACES2065-1", "ACES - ACES2065-1"],
         "Raw": ["Raw", "Utility - Raw"],
@@ -127,7 +145,14 @@ class ImageConverter:
         "srgb_display": "sRGB - Display",
         "srgb-display": "sRGB - Display",
         "srgb_rec709_scene": "sRGB - Display",
-        "rec1886_rec709_display": "sRGB - Display",
+        "rec1886_rec709_display": "Rec.1886 Rec.709 - Display",
+        "rec1886_rec2020_display": "Rec.1886 Rec.2020 - Display",
+        "rec2100_hlg_display": "Rec.2100-HLG - Display",
+        "rec2100_pq_display": "Rec.2100-PQ - Display",
+        "st2084_p3_d65_display": "ST2084-P3-D65 - Display",
+        "p3_d60_display": "P3-D60 - Display",
+        "p3_d65_display": "P3-D65 - Display",
+        "p3_dci_display": "P3-DCI - Display",
         "raw": "Raw",
     }
     
@@ -174,8 +199,7 @@ class ImageConverter:
 
         settings = settings or {}
         if settings.get("ocio_config") != "Custom...":
-            if self.ocio_config is None:
-                self._init_ocio()
+            self._init_ocio()
             return None
 
         config_path = settings.get("ocio_config_path")
@@ -198,6 +222,15 @@ class ImageConverter:
         if not OCIO_AVAILABLE:
             return
         
+        bundled_config = get_bundled_ocio_config_path()
+        if bundled_config is not None:
+            try:
+                os.environ["OCIO"] = str(bundled_config)
+                self.ocio_config = ocio.Config.CreateFromFile(str(bundled_config))
+                return
+            except Exception:
+                logger.exception("Failed to load bundled OCIO config from %s", bundled_config)
+
         try:
             # Try to get config from environment
             self.ocio_config = ocio.GetCurrentConfig()
