@@ -266,7 +266,7 @@ class ConversionPanel(QWidget):
 
         self.video_output_mode_combo = QComboBox()
         self.video_output_mode_combo.setStyleSheet(self.COMBO_STYLE)
-        self.video_output_mode_combo.addItems(["Video File", "Image Sequence"])
+        self.video_output_mode_combo.addItems(["Video File", "Audio Only (MP3)", "Image Sequence"])
         self.video_output_mode_combo.currentTextChanged.connect(self.update_video_mode_options)
         self.video_mode_row = format_card.add_row("Mode", self.video_output_mode_combo)
         
@@ -946,7 +946,7 @@ class ConversionPanel(QWidget):
     
     def update_quality_widgets(self, index: int):
         """Update quality widgets based on mode selection."""
-        if hasattr(self, "video_output_mode_combo") and self.video_output_mode_combo.currentText() == "Image Sequence":
+        if hasattr(self, "video_output_mode_combo") and self.video_output_mode_combo.currentText() != "Video File":
             self.crf_slider.setEnabled(False)
             self.bitrate_spin.setEnabled(False)
             return
@@ -969,37 +969,41 @@ class ConversionPanel(QWidget):
     def update_video_mode_options(self, mode_text: str):
         """Toggle relevant controls for video file vs image sequence output."""
         is_sequence = mode_text == "Image Sequence"
+        is_audio_only = mode_text == "Audio Only (MP3)"
+        is_video_file = not is_sequence and not is_audio_only
 
         # Video-file-only controls
-        self.container_row.setVisible(not is_sequence)
-        self.codec_row.setVisible(not is_sequence)
-        self.audio_codec_row.setVisible(not is_sequence)
-        self.container_combo.setEnabled(not is_sequence)
-        self.codec_combo.setEnabled(not is_sequence)
-        self.audio_codec_combo.setEnabled(not is_sequence)
-        self.quality_mode_combo.setEnabled(not is_sequence)
-        self.crf_slider.setEnabled(not is_sequence and self.quality_mode_combo.currentIndex() == 0)
-        self.bitrate_spin.setEnabled(not is_sequence and self.quality_mode_combo.currentIndex() != 0)
-        self.preset_combo.setEnabled(not is_sequence)
-        self.hw_accel_combo.setEnabled(not is_sequence)
+        self.container_row.setVisible(is_video_file)
+        self.codec_row.setVisible(is_video_file)
+        self.audio_codec_row.setVisible(is_video_file)
+        self.container_combo.setEnabled(is_video_file)
+        self.codec_combo.setEnabled(is_video_file)
+        self.audio_codec_combo.setEnabled(is_video_file)
+        self.quality_mode_combo.setEnabled(is_video_file)
+        self.crf_slider.setEnabled(is_video_file and self.quality_mode_combo.currentIndex() == 0)
+        self.bitrate_spin.setEnabled(is_video_file and self.quality_mode_combo.currentIndex() != 0)
+        self.preset_combo.setEnabled(is_video_file)
+        self.hw_accel_combo.setEnabled(is_video_file)
 
         # Keep the sequence workflow focused/clean.
-        self.quality_card.setVisible(not is_sequence)
+        self.quality_card.setVisible(is_video_file)
         self.audio_card.setVisible(not is_sequence)
-        self.resolution_card.setVisible(not is_sequence)
-        self.hw_card.setVisible(not is_sequence)
+        self.resolution_card.setVisible(is_video_file)
+        self.hw_card.setVisible(is_video_file)
         self.video_presets_card.setVisible(is_sequence)
         self.sequence_card.setVisible(is_sequence)
         self._sync_video_sequence_suffix()
-        self.update_audio_options(self.audio_codec_combo.currentText())
+        self.update_audio_options("MP3" if is_audio_only else self.audio_codec_combo.currentText())
 
     def update_audio_options(self, codec_text: str):
         """Enable/disable advanced audio controls based on codec mode."""
         if not hasattr(self, "audio_bitrate_combo"):
             return
-        is_sequence = hasattr(self, "video_output_mode_combo") and self.video_output_mode_combo.currentText() == "Image Sequence"
+        current_mode = self.video_output_mode_combo.currentText() if hasattr(self, "video_output_mode_combo") else "Video File"
+        is_sequence = current_mode == "Image Sequence"
+        is_audio_only = current_mode == "Audio Only (MP3)"
         codec_mode = (codec_text or "").strip()
-        audio_allowed = (not is_sequence) and codec_mode not in {"No Audio", "Copy"}
+        audio_allowed = (is_audio_only or not is_sequence) and codec_mode not in {"No Audio", "Copy"}
 
         self.audio_bitrate_combo.setEnabled(audio_allowed)
         self.audio_sample_rate_combo.setEnabled(audio_allowed)
@@ -1039,12 +1043,19 @@ class ConversionPanel(QWidget):
     def _sync_video_sequence_suffix(self):
         """Keep sequence suffix defaults in sync with output mode/format."""
         is_sequence = self.video_output_mode_combo.currentText() == "Image Sequence"
+        is_audio_only = self.video_output_mode_combo.currentText() == "Audio Only (MP3)"
         is_exr = self.sequence_format_combo.currentText() == "EXR"
         current_suffix = self.suffix_edit.text().strip()
 
+        if is_audio_only:
+            self.suffix_edit.setPlaceholderText("_audio")
+            if current_suffix in {"", "_converted", "_frames", "_acescg", "_acescg_seq"}:
+                self.suffix_edit.setText("_audio")
+            return
+
         if not is_sequence:
             self.suffix_edit.setPlaceholderText("_converted")
-            if current_suffix in {"_frames", "_acescg", "_acescg_seq"}:
+            if current_suffix in {"_audio", "_frames", "_acescg", "_acescg_seq"}:
                 self.suffix_edit.clear()
             return
 
@@ -1205,12 +1216,13 @@ class ConversionPanel(QWidget):
         if self.mode == "video":
             output_mode = self.video_output_mode_combo.currentText()
             is_sequence = output_mode == "Image Sequence"
-            default_suffix = "_acescg" if (is_sequence and self.sequence_format_combo.currentText() == "EXR") else ("_frames" if is_sequence else "_converted")
+            is_audio_only = output_mode == "Audio Only (MP3)"
+            default_suffix = "_acescg" if (is_sequence and self.sequence_format_combo.currentText() == "EXR") else ("_frames" if is_sequence else ("_audio" if is_audio_only else "_converted"))
             return {
                 "output_mode": output_mode,
                 "container": self.container_combo.currentText(),
                 "codec": self.codec_combo.currentText(),
-                "audio_codec": self.audio_codec_combo.currentText(),
+                "audio_codec": "MP3" if is_audio_only else self.audio_codec_combo.currentText(),
                 "audio_bitrate_kbps": self._get_audio_bitrate_value(),
                 "audio_sample_rate": self.audio_sample_rate_combo.currentText(),
                 "audio_channels": self.audio_channels_combo.currentText(),

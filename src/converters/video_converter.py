@@ -161,6 +161,38 @@ class VideoConverter:
     def build_ffmpeg_command(self, input_path: str, output_path: str, settings: dict) -> list:
         """Build FFmpeg command from settings."""
         cmd = [self.ffmpeg_path, "-y", "-i", input_path]
+
+        if settings.get("output_mode") == "Audio Only (MP3)":
+            cmd.extend(["-vn", "-c:a", self.AUDIO_CODECS["MP3"]])
+
+            try:
+                bitrate_kbps = int(settings.get("audio_bitrate_kbps", 192))
+            except Exception:
+                bitrate_kbps = 192
+            bitrate_kbps = max(32, min(1024, bitrate_kbps))
+            cmd.extend(["-b:a", f"{bitrate_kbps}k"])
+
+            sample_rate = settings.get("audio_sample_rate", "Original")
+            if sample_rate and sample_rate != "Original":
+                cmd.extend(["-ar", str(sample_rate)])
+
+            channels = settings.get("audio_channels", "Original")
+            if channels and channels != "Original":
+                channel_count = "".join(ch for ch in str(channels).split()[0] if ch.isdigit())
+                if channel_count:
+                    cmd.extend(["-ac", channel_count])
+
+            if settings.get("audio_loudnorm"):
+                cmd.extend(["-af", "loudnorm=I=-16:TP=-1.5:LRA=11"])
+
+            metadata_policy = settings.get("metadata_policy", "Preserve")
+            if metadata_policy == "Strip":
+                cmd.extend(["-map_metadata", "-1", "-map_chapters", "-1"])
+            else:
+                cmd.extend(["-map_metadata", "0"])
+
+            cmd.append(output_path)
+            return cmd
         
         # Get codec
         codec_name = settings.get("codec", "H.264 (libx264)")
@@ -556,8 +588,9 @@ class VideoConverter:
         output_dir = settings.get("output_path") or str(input_file.parent)
         Path(output_dir).mkdir(parents=True, exist_ok=True)
 
-        suffix = settings.get("suffix", "_converted")
-        container = self.CONTAINERS.get(settings.get("container", "MP4"), "mp4")
+        is_audio_only = settings.get("output_mode") == "Audio Only (MP3)"
+        suffix = settings.get("suffix", "_audio" if is_audio_only else "_converted")
+        container = "mp3" if is_audio_only else self.CONTAINERS.get(settings.get("container", "MP4"), "mp4")
         output_name = f"{input_file.stem}{suffix}.{container}"
         output_path = Path(output_dir) / output_name
 
@@ -590,7 +623,7 @@ class VideoConverter:
             cmd,
             duration,
             progress_callback=progress_callback,
-            start_message=f"Starting conversion: {input_file.name}",
+            start_message=(f"Extracting MP3: {input_file.name}" if is_audio_only else f"Starting conversion: {input_file.name}"),
             cancel_callback=cancel_callback,
         )
 
