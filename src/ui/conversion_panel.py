@@ -1,13 +1,22 @@
 """
 Multi-Converter - Conversion Panel Widget
 """
+import os
+import subprocess
+import tempfile
+from pathlib import Path
+
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, 
     QComboBox, QSpinBox, QDoubleSpinBox, QCheckBox, QGroupBox,
     QFormLayout, QLineEdit, QPushButton, QFileDialog,
-    QSlider, QFrame, QScrollArea, QGridLayout
+    QSlider, QFrame, QScrollArea, QGridLayout, QSizePolicy
 )
-from PyQt6.QtCore import Qt
+from PyQt6.QtCore import Qt, QTimer, pyqtSignal, QSize
+from PyQt6.QtGui import QPixmap
+
+from ..core.process_utils import build_external_tool_env, windows_creation_flags
+from .timeline_range import TimelineRangePanel
 
 
 class SectionCard(QFrame):
@@ -83,6 +92,240 @@ class SectionCard(QFrame):
     def add_widget(self, widget: QWidget):
         """Add a widget directly to the content area."""
         self.content_layout.addWidget(widget)
+
+
+class SequenceClipPreview(QWidget):
+    """Preview + editor-style timeline for video-to-sequence clip range."""
+
+    clip_range_changed = pyqtSignal()
+    PREVIEW_HEIGHT = 160
+
+    def __init__(self, panel: "ConversionPanel"):
+        super().__init__()
+        self._panel = panel
+        self._source_path: str | None = None
+        self._ffmpeg_path = "ffmpeg"
+        self._duration = 0.0
+        self._syncing = False
+        self._debounce = QTimer(self)
+        self._debounce.setSingleShot(True)
+        self._debounce.setInterval(180)
+        self._debounce.timeout.connect(self._render_current_position)
+        self._setup_ui()
+
+    def _setup_ui(self):
+        self.setStyleSheet("background: transparent;")
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(8)
+
+        self.preview_label = QLabel("Drop a video to set in/out on the timeline")
+        self.preview_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.preview_label.setFixedHeight(self.PREVIEW_HEIGHT)
+        self.preview_label.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.preview_label.setScaledContents(False)
+        self.preview_label.setStyleSheet(
+            "background: #141414; border: 1px solid #333; border-radius: 8px; color: #666; font-size: 11px;"
+        )
+        layout.addWidget(self.preview_label)
+
+        hint = QLabel("Drag blue (in) and green (out) handles · drag selection to move · click to scrub")
+        hint.setStyleSheet("color: #555; font-size: 10px;")
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+
+        self.timeline_panel = TimelineRangePanel()
+        self.timeline_panel.range_changed.connect(self._on_timeline_range_changed)
+        self.timeline_panel.playhead_changed.connect(self._schedule_render)
+        self.timeline_panel.set_enabled(False)
+        layout.addWidget(self.timeline_panel)
+
+    def set_ffmpeg_path(self, ffmpeg_path: str):
+        self._ffmpeg_path = (ffmpeg_path or "ffmpeg").strip().strip("\"'") or "ffmpeg"
+
+    def set_source_video(self, video_path: str | None, duration: float = 0.0):
+        self._source_path = video_path if video_path and Path(video_path).exists() else None
+        self._duration = max(0.0, float(duration or 0.0))
+        if not self._source_path or self._duration <= 0:
+            self.preview_label.setText("Drop a video to set in/out on the timeline")
+            self.preview_label.setPixmap(QPixmap())
+            self.timeline_panel.set_enabled(False)
+            return
+
+        panel = self._panel
+        range_mode = panel.sequence_range_mode_combo.currentText()
+        if range_mode in {"Full Clip", "Time Range (seconds)"}:
+            end_time = float(panel.sequence_end_time_spin.value())
+            start_time = float(panel.sequence_start_time_spin.value())
+            if end_time <= start_time or end_time > self._duration:
+                panel.sequence_end_time_spin.blockSignals(True)
+                panel.sequence_start_time_spin.blockSignals(True)
+                panel.sequence_start_time_spin.setValue(0.0)
+                panel.sequence_end_time_spin.setValue(self._duration)
+                panel.sequence_start_time_spin.blockSignals(False)
+                panel.sequence_end_time_spin.blockSignals(False)
+
+        self.timeline_panel.set_duration(self._duration)
+        self.timeline_panel.set_enabled(True)
+        self.sync_from_panel()
+        self._schedule_render()
+
+    def refresh_bounds(self):
+        """Sync timeline from panel spinboxes."""
+        if not self._source_path or self._duration <= 0:
+            return
+        self.sync_from_panel()
+
+    def _read_range_from_panel(self) -> tuple[float, float]:
+        panel = self._panel
+        range_mode = panel.sequence_range_mode_combo.currentText()
+        fps = panel._preview_output_fps()
+
+        if range_mode == "Time Range (seconds)":
+            start = float(panel.sequence_start_time_spin.value())
+            end = float(panel.sequence_end_time_spin.value())
+        elif range_mode == "Frame Range":
+            start_frame = panel.sequence_start_frame_spin.value()
+            end_frame = panel.sequence_end_frame_spin.value()
+            if end_frame < start_frame:
+                return 0.0, 0.0
+            start = max(0.0, (start_frame - 1) / fps)
+            end = start + (end_frame - start_frame + 1) / fps
+        else:
+            start = 0.0
+            end = self._duration
+
+        if self._duration > 0:
+            end = min(end, self._duration)
+            start = min(start, end)
+        if end <= start:
+            end = min(self._duration, start + max(1.0 / max(fps, 1.0), 0.04))
+        return start, end
+
+    def sync_from_panel(self):
+        """Push panel values into the timeline without emitting panel updates."""
+        if self._syncing or not self._source_path or self._duration <= 0:
+            return
+        start, end = self._read_range_from_panel()
+        playhead = self.timeline_panel.timeline.get_playhead()
+        if playhead < start or playhead > end:
+            playhead = start
+        self._syncing = True
+        self.timeline_panel.set_range(start, end, emit=False)
+        self.timeline_panel.set_playhead(playhead, emit=False)
+        self._syncing = False
+
+    def _apply_range_to_panel(self, start: float, end: float):
+        """Write timeline in/out to panel controls."""
+        panel = self._panel
+        fps = panel._preview_output_fps()
+        range_mode = panel.sequence_range_mode_combo.currentText()
+
+        if range_mode == "Full Clip":
+            panel.sequence_range_mode_combo.blockSignals(True)
+            panel.sequence_range_mode_combo.setCurrentText("Time Range (seconds)")
+            panel.sequence_range_mode_combo.blockSignals(False)
+            panel.update_sequence_range_mode("Time Range (seconds)")
+
+        panel.sequence_start_time_spin.blockSignals(True)
+        panel.sequence_end_time_spin.blockSignals(True)
+        panel.sequence_start_frame_spin.blockSignals(True)
+        panel.sequence_end_frame_spin.blockSignals(True)
+
+        panel.sequence_start_time_spin.setValue(start)
+        panel.sequence_end_time_spin.setValue(end)
+
+        start_frame = max(1, int(round(start * fps)) + 1)
+        frame_count = max(1, int(round((end - start) * fps)))
+        end_frame = start_frame + frame_count - 1
+        panel.sequence_start_frame_spin.setValue(start_frame)
+        panel.sequence_end_frame_spin.setValue(end_frame)
+
+        panel.sequence_start_time_spin.blockSignals(False)
+        panel.sequence_end_time_spin.blockSignals(False)
+        panel.sequence_start_frame_spin.blockSignals(False)
+        panel.sequence_end_frame_spin.blockSignals(False)
+
+    def _on_timeline_range_changed(self, start: float, end: float):
+        if self._syncing:
+            return
+        self._syncing = True
+        self._apply_range_to_panel(start, end)
+        self._syncing = False
+        self._schedule_render()
+        self.clip_range_changed.emit()
+
+    def _schedule_render(self):
+        self._debounce.start()
+
+    def _render_current_position(self):
+        if not self._source_path or self._duration <= 0:
+            return
+
+        preview_time = self.timeline_panel.timeline.get_playhead()
+        start, end = self.timeline_panel.timeline.get_range()
+        fps = self._panel._preview_output_fps()
+        frame_index = int(round((preview_time - start) * fps)) if fps > 0 else 0
+        output_frame = self._panel.sequence_start_frame_spin.value() + max(0, frame_index)
+
+        temp_path = Path(tempfile.gettempdir()) / f"mc_seq_preview_{os.getpid()}.jpg"
+        try:
+            cmd = [
+                self._ffmpeg_path,
+                "-y",
+                "-ss",
+                f"{preview_time:.6f}",
+                "-i",
+                self._source_path,
+                "-frames:v",
+                "1",
+                "-q:v",
+                "2",
+                "-vf",
+                "scale=640:-1",
+                str(temp_path),
+            ]
+            result = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=12,
+                env=build_external_tool_env(),
+                creationflags=windows_creation_flags(),
+            )
+            if result.returncode != 0 or not temp_path.exists():
+                self.preview_label.setText("Preview unavailable")
+                self.preview_label.setPixmap(QPixmap())
+                return
+
+            pixmap = QPixmap(str(temp_path))
+            if pixmap.isNull():
+                self.preview_label.setText("Preview unavailable")
+                return
+            target_w = max(1, self.preview_label.width() - 8)
+            target_h = max(1, self.PREVIEW_HEIGHT - 8)
+            scaled = pixmap.scaled(
+                QSize(target_w, target_h),
+                Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.SmoothTransformation,
+            )
+            self.preview_label.setPixmap(scaled)
+            self.preview_label.setText("")
+            self.preview_label.setFixedHeight(self.PREVIEW_HEIGHT)
+            self.timeline_panel.playhead_label.setText(
+                f"Playhead {self.timeline_panel.timeline._format_time(preview_time)}  |  "
+                f"output frame {output_frame}"
+            )
+        except Exception:
+            self.preview_label.setText("Preview unavailable")
+            self.preview_label.setPixmap(QPixmap())
+        finally:
+            try:
+                temp_path.unlink(missing_ok=True)
+            except Exception:
+                pass
 
 
 class ConversionPanel(QWidget):
@@ -432,7 +675,7 @@ class ConversionPanel(QWidget):
 
         self.sequence_range_mode_combo = QComboBox()
         self.sequence_range_mode_combo.setStyleSheet(self.COMBO_STYLE)
-        self.sequence_range_mode_combo.addItems(["Full Clip", "Time Range (seconds)"])
+        self.sequence_range_mode_combo.addItems(["Full Clip", "Time Range (seconds)", "Frame Range"])
         self.sequence_range_mode_combo.currentTextChanged.connect(self.update_sequence_range_mode)
         self.sequence_card.add_row("Clip Range", self.sequence_range_mode_combo)
 
@@ -465,6 +708,9 @@ class ConversionPanel(QWidget):
         self.sequence_end_time_spin.setValue(10.0)
         self.sequence_end_time_spin.setSuffix(" s")
         self.sequence_card.add_row("End Time", self.sequence_end_time_spin)
+
+        self.sequence_clip_preview = SequenceClipPreview(self)
+        self.sequence_card.add_widget(self.sequence_clip_preview)
 
         layout.addWidget(self.sequence_card)
         layout.removeWidget(self.sequence_card)
@@ -590,7 +836,7 @@ class ConversionPanel(QWidget):
 
         self.sequence_video_fps_combo = QComboBox()
         self.sequence_video_fps_combo.setStyleSheet(self.COMBO_STYLE)
-        self.sequence_video_fps_combo.addItems(["24", "25", "30", "60"])
+        self.sequence_video_fps_combo.addItems(["23.98", "24", "25", "30", "48", "50", "60", "120"])
         self.sequence_video_fps_combo.setCurrentText("24")
         self.sequence_video_card.add_row("Frame Rate", self.sequence_video_fps_combo)
 
@@ -1020,14 +1266,54 @@ class ConversionPanel(QWidget):
             value = 192
         return max(32, min(1024, value))
 
+    def _preview_output_fps(self) -> float:
+        """Resolve fps used by sequence preview and frame-range clipping."""
+        selected_fps = self.fps_combo.currentText()
+        if selected_fps != "Original":
+            try:
+                fps_value = float(selected_fps)
+                if fps_value > 0:
+                    return fps_value
+            except Exception:
+                pass
+        return 24.0
+
+    def update_sequence_clip_preview(self, video_path: str | None = None, duration: float = 0.0):
+        """Update scrub preview for the current clip settings."""
+        if not hasattr(self, "sequence_clip_preview"):
+            return
+        if video_path is not None:
+            self.sequence_clip_preview.set_source_video(video_path, duration)
+        else:
+            self.sequence_clip_preview.refresh_bounds()
+
+    def sync_sequence_timeline_from_panel(self):
+        """Sync timeline handles from spinbox values."""
+        if hasattr(self, "sequence_clip_preview"):
+            self.sequence_clip_preview.sync_from_panel()
+
     def update_sequence_range_mode(self, range_mode: str):
         """Enable only range fields needed by current sequence range mode."""
         is_time = range_mode == "Time Range (seconds)"
-        # Frame numbering controls are always active for naming conventions.
+        is_frame = range_mode == "Frame Range"
         self.sequence_start_frame_spin.setEnabled(True)
-        self.sequence_end_frame_spin.setEnabled(True)
+        self.sequence_end_frame_spin.setEnabled(not is_time)
         self.sequence_start_time_spin.setEnabled(is_time)
         self.sequence_end_time_spin.setEnabled(is_time)
+        if is_frame:
+            self.sequence_start_frame_spin.setToolTip("First source frame to export (1-based)")
+            self.sequence_end_frame_spin.setToolTip("Last source frame to export (1-based)")
+        else:
+            self.sequence_start_frame_spin.setToolTip("First output frame number")
+            self.sequence_end_frame_spin.setToolTip("Last output frame number (auto in Full/Time modes)")
+        self.sync_sequence_timeline_from_panel()
+        if hasattr(self, "sequence_end_frame_spin") and is_frame:
+            end_value = max(
+                self.sequence_start_frame_spin.value(),
+                self.sequence_end_frame_spin.value(),
+            )
+            if self.sequence_end_frame_spin.value() != end_value:
+                self.sequence_end_frame_spin.setValue(end_value)
 
     def update_sequence_format_options(self, format_text: str):
         """Update sequence options based on output image format."""

@@ -363,21 +363,41 @@ class VideoConverter:
         
         return cmd
 
-    def build_sequence_command(self, input_path: str, output_pattern: str, settings: dict) -> list:
+    def build_sequence_command(
+        self,
+        input_path: str,
+        output_pattern: str,
+        settings: dict,
+        clip: Optional[dict] = None,
+    ) -> list:
         """Build FFmpeg command for video-to-image-sequence extraction."""
         cmd = [self.ffmpeg_path, "-y"]
 
-        range_mode = settings.get("sequence_range_mode", "Full Clip")
-        start_time = float(settings.get("sequence_start_time", 0.0))
-        end_time = float(settings.get("sequence_end_time", 0.0))
-        if range_mode == "Time Range (seconds)" and start_time > 0:
-            cmd.extend(["-ss", f"{start_time:.3f}"])
+        if clip is None:
+            clip = settings.get("_sequence_clip") or {
+                "start_time": 0.0,
+                "duration": 0.0,
+                "frame_count": int(settings.get("_sequence_frame_limit", 0) or 0),
+                "start_number": int(
+                    settings.get(
+                        "sequence_start_frame",
+                        settings.get("sequence_start_number", 1001),
+                    )
+                ),
+                "output_fps": self._resolve_output_fps(settings, {}),
+                "valid": True,
+            }
 
+        start_time = float(clip.get("start_time", 0.0))
+        duration = float(clip.get("duration", 0.0))
+        frame_count = int(clip.get("frame_count", 0) or 0)
+        start_number = int(clip.get("start_number", 1001))
+
+        if start_time > 0:
+            cmd.extend(["-ss", f"{start_time:.6f}"])
         cmd.extend(["-i", input_path])
-
-        if range_mode == "Time Range (seconds)" and end_time > start_time:
-            duration = max(0.001, end_time - start_time)
-            cmd.extend(["-t", f"{duration:.3f}"])
+        if duration > 0:
+            cmd.extend(["-t", f"{duration:.6f}"])
 
         filters = []
 
@@ -392,23 +412,19 @@ class VideoConverter:
         if filters:
             cmd.extend(["-vf", ",".join(filters)])
 
-        fps = settings.get("fps", "Original")
-        if fps != "Original":
-            cmd.extend(["-r", fps])
+        output_fps = float(clip.get("output_fps", 0.0) or 0.0)
+        selected_fps = settings.get("fps", "Original")
+        if selected_fps != "Original":
+            cmd.extend(["-r", selected_fps])
+        elif output_fps > 0:
+            cmd.extend(["-r", f"{output_fps:g}"])
 
         sequence_format = settings.get("sequence_format", "PNG")
         format_info = self.SEQUENCE_FORMATS.get(sequence_format, self.SEQUENCE_FORMATS["PNG"])
-        start_number = int(
-            settings.get(
-                "sequence_start_frame",
-                settings.get("sequence_start_number", 1001),
-            )
-        )
-        frame_limit = int(settings.get("_sequence_frame_limit", 0) or 0)
 
         cmd.extend(["-start_number", str(start_number), "-an", "-vsync", "0", "-c:v", format_info["codec"]])
-        if frame_limit > 0:
-            cmd.extend(["-frames:v", str(frame_limit)])
+        if frame_count > 0:
+            cmd.extend(["-frames:v", str(frame_count)])
 
         if sequence_format == "JPEG":
             # FFmpeg JPEG quality scale: lower is better.
@@ -458,6 +474,111 @@ class VideoConverter:
             if fps_value > 0:
                 return fps_value
         return 24.0
+
+    @staticmethod
+    def _get_media_duration(media_info: dict) -> float:
+        """Read clip duration in seconds from ffprobe output."""
+        try:
+            duration = float(media_info.get("format", {}).get("duration", 0) or 0)
+            if duration > 0:
+                return duration
+        except (ValueError, TypeError):
+            pass
+
+        for stream in media_info.get("streams", []):
+            if stream.get("codec_type") != "video":
+                continue
+            try:
+                duration = float(stream.get("duration", 0) or 0)
+                if duration > 0:
+                    return duration
+            except (ValueError, TypeError):
+                continue
+        return 0.0
+
+    def resolve_sequence_clip(self, settings: dict, media_info: dict) -> dict:
+        """
+        Resolve clip timing and output numbering for video-to-sequence export.
+
+        Returns keys: start_time, duration, frame_count, start_number, output_fps.
+        """
+        range_mode = settings.get("sequence_range_mode", "Full Clip")
+        output_fps = self._resolve_output_fps(settings, media_info)
+        source_duration = self._get_media_duration(media_info)
+
+        start_number = int(
+            settings.get(
+                "sequence_start_frame",
+                settings.get("sequence_start_number", 1001),
+            )
+        )
+        end_number = int(settings.get("sequence_end_frame", start_number))
+
+        start_time = 0.0
+        duration = source_duration
+        frame_count = 0
+
+        if range_mode == "Time Range (seconds)":
+            start_time = max(0.0, float(settings.get("sequence_start_time", 0.0)))
+            end_time = float(settings.get("sequence_end_time", 0.0))
+            if end_time <= start_time:
+                return {
+                    "start_time": start_time,
+                    "duration": 0.0,
+                    "frame_count": 0,
+                    "start_number": start_number,
+                    "output_fps": output_fps,
+                    "valid": False,
+                }
+            if source_duration > 0:
+                end_time = min(end_time, source_duration)
+            duration = max(0.0, end_time - start_time)
+            frame_count = max(1, int(round(duration * output_fps))) if duration > 0 else 0
+        elif range_mode == "Frame Range":
+            if end_number < start_number:
+                return {
+                    "start_time": 0.0,
+                    "duration": 0.0,
+                    "frame_count": 0,
+                    "start_number": start_number,
+                    "output_fps": output_fps,
+                    "valid": False,
+                }
+            frame_count = end_number - start_number + 1
+            start_time = max(0.0, (start_number - 1) / output_fps)
+            duration = frame_count / output_fps
+            if source_duration > 0:
+                duration = min(duration, max(0.0, source_duration - start_time))
+                frame_count = max(1, int(round(duration * output_fps)))
+        else:
+            if source_duration > 0:
+                frame_count = max(1, int(round(source_duration * output_fps)))
+                duration = source_duration
+            elif end_number >= start_number:
+                frame_count = end_number - start_number + 1
+                duration = frame_count / output_fps if output_fps > 0 else 0.0
+            else:
+                frame_count = 1
+                duration = 1.0 / output_fps if output_fps > 0 else 0.0
+
+        if frame_count <= 0 or duration <= 0:
+            return {
+                "start_time": start_time,
+                "duration": 0.0,
+                "frame_count": 0,
+                "start_number": start_number,
+                "output_fps": output_fps,
+                "valid": False,
+            }
+
+        return {
+            "start_time": start_time,
+            "duration": duration,
+            "frame_count": frame_count,
+            "start_number": start_number,
+            "output_fps": output_fps,
+            "valid": True,
+        }
 
     def _run_ffmpeg_command(
         self,
@@ -670,41 +791,24 @@ class VideoConverter:
         output_pattern = str(output_dir / f"{resolved_prefix}.%04d.{format_info['ext']}")
 
         media_info = self.get_media_info(input_path)
-        try:
-            duration = float(media_info.get("format", {}).get("duration", 0))
-        except (ValueError, TypeError):
-            duration = 0
+        clip = self.resolve_sequence_clip(settings, media_info)
+        if not clip.get("valid"):
+            range_mode = settings.get("sequence_range_mode", "Full Clip")
+            if range_mode == "Frame Range":
+                message = "Sequence frame range is invalid (End Frame must be >= Start Frame)."
+            else:
+                message = "Sequence time range is invalid (End Time must be greater than Start Time)."
+            return {"success": False, "output_path": None, "error": message}
 
-        range_mode = settings.get("sequence_range_mode", "Full Clip")
-        if range_mode == "Time Range (seconds)":
-            start_time = float(settings.get("sequence_start_time", 0.0))
-            end_time = float(settings.get("sequence_end_time", 0.0))
-            if end_time > start_time:
-                duration = end_time - start_time
-
-        output_fps = self._resolve_output_fps(settings, media_info)
-        frame_limit = 0
+        duration = float(clip.get("duration", 0.0))
+        output_fps = float(clip.get("output_fps", 24.0) or 24.0)
         if output_fps > 0 and duration > 0:
-            frame_limit = max(1, int(round(duration * output_fps)))
-            duration = frame_limit / output_fps
-        elif output_fps > 0:
-            start_number = int(
-                settings.get(
-                    "sequence_start_frame",
-                    settings.get("sequence_start_number", 1001),
-                )
-            )
-            end_number = int(settings.get("sequence_end_frame", start_number))
-            if end_number < start_number:
-                end_number = start_number
-            frame_limit = end_number - start_number + 1
-            duration = frame_limit / output_fps
+            duration = int(clip.get("frame_count", 0) or 0) / output_fps
 
         cmd_settings = settings.copy()
-        if frame_limit > 0:
-            cmd_settings["_sequence_frame_limit"] = frame_limit
+        cmd_settings["_sequence_clip"] = clip
 
-        cmd = self.build_sequence_command(input_path, output_pattern, cmd_settings)
+        cmd = self.build_sequence_command(input_path, output_pattern, cmd_settings, clip=clip)
         result = self._run_ffmpeg_command(
             cmd,
             duration,

@@ -371,6 +371,14 @@ class MainWindow(QMainWindow):
         self.video_panel.sequence_start_time_spin.valueChanged.connect(self._refresh_video_sequence_frame_defaults)
         self.video_panel.sequence_end_time_spin.valueChanged.connect(self._refresh_video_sequence_frame_defaults)
         self.video_panel.sequence_start_frame_spin.valueChanged.connect(self._refresh_video_sequence_frame_defaults)
+        self.video_panel.sequence_end_frame_spin.valueChanged.connect(self._refresh_video_sequence_frame_defaults)
+        self.video_panel.sequence_end_frame_spin.valueChanged.connect(self._refresh_video_sequence_preview)
+        self.video_panel.sequence_start_frame_spin.valueChanged.connect(self._refresh_video_sequence_preview)
+        self.video_panel.sequence_start_time_spin.valueChanged.connect(self._refresh_video_sequence_preview)
+        self.video_panel.sequence_end_time_spin.valueChanged.connect(self._refresh_video_sequence_preview)
+        self.video_panel.sequence_range_mode_combo.currentTextChanged.connect(self._refresh_video_sequence_preview)
+        self.video_panel.fps_combo.currentTextChanged.connect(self._refresh_video_sequence_preview)
+        self.video_panel.sequence_clip_preview.clip_range_changed.connect(self._refresh_video_sequence_frame_defaults)
         self._apply_tool_paths_from_settings()
         self._refresh_video_sequence_frame_defaults()
     
@@ -846,6 +854,7 @@ class MainWindow(QMainWindow):
 
     def _on_input_files_changed(self, _files: list):
         """Refresh frame-number defaults when the input selection changes."""
+        self._media_probe_cache.clear()
         self._refresh_video_sequence_frame_defaults()
 
     def _on_tab_changed(self, _index: int):
@@ -930,6 +939,26 @@ class MainWindow(QMainWindow):
             fps_value = 24.0
         return fps_value
 
+    def _refresh_video_sequence_preview(self, *_):
+        """Update sequence clip scrub preview from the first selected video."""
+        if not hasattr(self, "video_panel"):
+            return
+        if self.video_panel.video_output_mode_combo.currentText() != "Image Sequence":
+            return
+
+        ffmpeg_path = (self.app_settings.get("ffmpeg_path") or self.video_converter.ffmpeg_path or "ffmpeg").strip()
+        self.video_panel.sequence_clip_preview.set_ffmpeg_path(ffmpeg_path)
+
+        first_video = self._get_first_input_video()
+        if not first_video:
+            self.video_panel.update_sequence_clip_preview(None, 0.0)
+            return
+
+        media_info = self._get_cached_media_info(first_video)
+        duration = 0.0 if media_info.get("error") else self._get_clip_duration_seconds(media_info)
+        self.video_panel.update_sequence_clip_preview(first_video, duration)
+        self.video_panel.sequence_clip_preview.sync_from_panel()
+
     def _refresh_video_sequence_frame_defaults(self, *_):
         """Keep sequence frame numbering aligned to clip length and fps."""
         if not hasattr(self, "video_panel"):
@@ -937,29 +966,42 @@ class MainWindow(QMainWindow):
         if self.video_panel.video_output_mode_combo.currentText() != "Image Sequence":
             return
 
+        range_mode = self.video_panel.sequence_range_mode_combo.currentText()
         start_frame = max(1, self.video_panel.sequence_start_frame_spin.value())
         if start_frame != self.video_panel.sequence_start_frame_spin.value():
             self.video_panel.sequence_start_frame_spin.blockSignals(True)
             self.video_panel.sequence_start_frame_spin.setValue(start_frame)
             self.video_panel.sequence_start_frame_spin.blockSignals(False)
 
+        if range_mode == "Frame Range":
+            end_frame = max(start_frame, self.video_panel.sequence_end_frame_spin.value())
+            if end_frame != self.video_panel.sequence_end_frame_spin.value():
+                self.video_panel.sequence_end_frame_spin.blockSignals(True)
+                self.video_panel.sequence_end_frame_spin.setValue(end_frame)
+                self.video_panel.sequence_end_frame_spin.blockSignals(False)
+            self._refresh_video_sequence_preview()
+            return
+
         first_video = self._get_first_input_video()
         if not first_video:
             self.video_panel.sequence_end_frame_spin.setValue(start_frame)
+            self._refresh_video_sequence_preview()
             return
 
         media_info = self._get_cached_media_info(first_video)
         if media_info.get("error"):
             self.video_panel.sequence_end_frame_spin.setValue(start_frame)
+            self._refresh_video_sequence_preview()
             return
 
         duration = self._get_clip_duration_seconds(media_info)
         if duration <= 0:
             self.video_panel.sequence_end_frame_spin.setValue(start_frame)
+            self._refresh_video_sequence_preview()
             return
 
         clip_duration = duration
-        if self.video_panel.sequence_range_mode_combo.currentText() == "Time Range (seconds)":
+        if range_mode == "Time Range (seconds)":
             start_time = self.video_panel.sequence_start_time_spin.value()
             end_time = self.video_panel.sequence_end_time_spin.value()
             if end_time <= start_time:
@@ -976,6 +1018,7 @@ class MainWindow(QMainWindow):
         self.video_panel.sequence_end_frame_spin.blockSignals(True)
         self.video_panel.sequence_end_frame_spin.setValue(end_frame)
         self.video_panel.sequence_end_frame_spin.blockSignals(False)
+        self._refresh_video_sequence_preview()
 
     @staticmethod
     def _detect_sequence_gaps(sequence_files: list[str]) -> list[int]:
@@ -1037,9 +1080,13 @@ class MainWindow(QMainWindow):
 
         if job_type == JobType.VIDEO:
             if settings.get("output_mode") == "Image Sequence":
-                if settings.get("sequence_range_mode") == "Time Range (seconds)":
+                range_mode = settings.get("sequence_range_mode", "Full Clip")
+                if range_mode == "Time Range (seconds)":
                     if float(settings.get("sequence_end_time", 0)) <= float(settings.get("sequence_start_time", 0)):
                         errors.append("Sequence time range is invalid (End Time must be greater than Start Time).")
+                elif range_mode == "Frame Range":
+                    if int(settings.get("sequence_end_frame", 0)) < int(settings.get("sequence_start_frame", 0)):
+                        errors.append("Sequence frame range is invalid (End Frame must be >= Start Frame).")
         else:
             if settings.get("image_output_mode") != "Video (Sequence -> MP4)":
                 if not self.image_converter._ensure_oiio(settings):
