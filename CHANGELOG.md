@@ -65,3 +65,100 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 [0.2.0]: https://github.com/your-org/Multi-Converter/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/your-org/Multi-Converter/releases/tag/v0.1.0
+
+
+Here are draft **release notes** and **patch notes** you can paste into `CHANGELOG.md`, a GitHub release, or internal docs. Version is suggested as **0.2.0** (Edit tab is a major addition); bump to **0.1.1** if you treat it as a small patch on 0.1.0.
+
+---
+
+## Multi-Converter 0.2.0 — Release notes
+
+### Edit tab — cut shots & assemble sequences
+
+Multi-Converter now includes a film-style **Edit** workflow alongside Video and Image conversion.
+
+**Cut Shots** — Split one long take into named shots:
+- Load a source video, set in/out on the timeline, and build a shot list
+- **Create Shots** dialog with auto naming (`sh0010` → `sh0020` → … + count)
+- Length per shot: frames, seconds, or fill source evenly
+- Export shots to `{source folder}/Edit/` (created automatically)
+- **Send Shots to Assemble** to load exported clips into the assembly timeline
+
+**Assemble** — Join ordered clips into one video:
+- Timeline built from the **main file list** (left panel) — drag to reorder
+- Per-clip trim (right edge + inspector duration/frames)
+- **Default frames per clip** when syncing from the file list
+- **Sequence OUT** marker — export and playback end at your chosen point (no extra black past clips)
+- Horizontal scroll when the timeline is wider than the window
+- Default output: `{first clip folder}/Edit/assembly.mp4`
+
+**Run Edit** runs cut jobs (one per shot) or a single assemble job via the existing job queue.
+
+### UI consistency
+
+- Unified slim scrollbars (vertical and horizontal) across the app
+- **Borderless dialogs** with custom title bars: Create Shots, Settings, Diagnostics
+- Shared dark theme for forms, buttons, and message boxes
+
+### Fixes in this release
+
+- Assemble export no longer fails when the `Edit` output folder does not exist yet
+- Clip trim can be extended again after shortening to minimum length
+- Timeline clip lengths no longer appear to change other clips when one is edited (fixed-scale timeline)
+- Shot/timeline selection and **Delete** / **Remove** work reliably
+- Assemble output path auto-fills from the first clip’s folder
+
+### Build
+
+Windows onedir build: `dist/Multi-Converter/Multi-Converter.exe` (PyInstaller, OCIO/OIIO/PyQt6 bundled).
+
+---
+
+## Patch notes (changelog)
+
+### Added
+
+| Area | Detail |
+|------|--------|
+| **Edit tab** | Third main tab with **Cut Shots** / **Assemble** submodes (`EditSegmentBar` below tabs) |
+| **Cut** | `EditSourceViewer`, shot table, in/out range, split at playhead, batch shot creator |
+| **Assemble** | `AssembleEditor`: viewer, transport, multi-clip `SequenceTimelineWidget`, Deliver inspector |
+| **Naming** | `shot_naming.py` — resolve/preview sequential shot names from first + second + count |
+| **Jobs** | `JobType.EDIT`, `EditConverter` — `cut_shot` (FFmpeg segment) and `assemble` (trim + concat) |
+| **Timeline** | Reorder clips, trim end, playhead scrub, play/pause, shot prev/next |
+| **Export** | `assemble_sequence_out`, per-clip specs capped at OUT; `_build_export_clip_specs()` |
+| **Theme** | `app_theme.py` — shared scrollbars, dialog forms, QMessageBox styling |
+| **Dialogs** | `frameless_dialog.py` — `FramelessDialog` + `DialogTitleBar` |
+
+### Changed
+
+- Assemble timeline uses **fixed 32 px/s** scale (not fit-to-width)
+- Edit segment bar moved to main window (avoids overlap with Video/Image/Edit tabs)
+- Global `application_chrome_stylesheet()` applied at app startup (`main.py`)
+- Settings, Create Shots, Diagnostics use frameless chrome
+
+### Fixed
+
+- **`edit_converter`**: `_ensure_output_parent()` creates `Edit/` (and any parent path) before FFmpeg write
+- **Trim**: `_x_to_time` capped at per-clip `source_duration`, not stale total timeline length
+- **Trim handle**: positioned at true clip end (not minimum visual width only)
+- **Preflight**: assemble output default `{first_clip_parent}/Edit/assembly.mp4` on load/validate
+- **Delete**: event filters on shot table and assemble timeline; click-to-select vs drag-to-reorder
+- **Concat**: trim segments when timeline duration &lt; source; respect sequence OUT on export
+
+### Known limitations
+
+- Assemble preview is still FFmpeg frame grabs (not full OCIO display transform)
+- `QMessageBox` styling depends on Qt; some native chrome may remain on certain platforms
+- FFmpeg is not bundled in the default build (configure in Settings)
+- Edit tab does not remove clips from the main file list when removed from the assemble timeline only
+
+---
+
+### Short patch summary (one paragraph)
+
+**0.2.0** adds the **Edit** tab for cutting a single take into named shots and assembling ordered clips with a Resolve-style timeline, OUT marker, and export to `Edit/assembly.mp4`. UI scrollbars and popups are unified with the main app’s borderless design. Fixes include auto-creating output folders, correct clip trim extension, independent clip lengths on the timeline, and reliable shot delete/select behavior.
+
+---
+
+If you want this written into `CHANGELOG.md` or tagged in git, switch to **Agent mode** and say the target version (e.g. `v0.2.0`).
