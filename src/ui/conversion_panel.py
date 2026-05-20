@@ -16,7 +16,10 @@ from PyQt6.QtCore import Qt, QTimer, pyqtSignal, QSize
 from PyQt6.QtGui import QPixmap
 
 from ..core.process_utils import build_external_tool_env, windows_creation_flags
+from ..core.preview_color import PreviewColorProcessor
+from ..core.sequence_naming import default_filename_template, preview_sequence_filename
 from .timeline_range import TimelineRangePanel
+from .timeline_media import TimelineMediaLoader
 
 
 class SectionCard(QFrame):
@@ -107,6 +110,9 @@ class SequenceClipPreview(QWidget):
         self._ffmpeg_path = "ffmpeg"
         self._duration = 0.0
         self._syncing = False
+        self._preview_settings: dict = {}
+        self._media_loader = TimelineMediaLoader()
+        self._preview_color = PreviewColorProcessor()
         self._debounce = QTimer(self)
         self._debounce.setSingleShot(True)
         self._debounce.setInterval(180)
@@ -143,9 +149,48 @@ class SequenceClipPreview(QWidget):
     def set_ffmpeg_path(self, ffmpeg_path: str):
         self._ffmpeg_path = (ffmpeg_path or "ffmpeg").strip().strip("\"'") or "ffmpeg"
 
+    def set_preview_settings(self, settings: dict | None):
+        """Pass app OCIO/tool settings for display-correct preview."""
+        self._preview_settings = dict(settings or {})
+
+    def stop_timeline_media(self):
+        """Stop background filmstrip/waveform extraction."""
+        self._media_loader.stop()
+
+    def _load_timeline_media(self):
+        if not self._source_path or self._duration <= 0:
+            return
+
+        def on_done(thumbs, waveform):
+            self.timeline_panel.set_filmstrip(thumbs)
+            self.timeline_panel.set_waveform(waveform)
+
+        def on_fail(_msg: str):
+            self.timeline_panel.set_filmstrip([])
+            self.timeline_panel.set_waveform([])
+
+        self._media_loader.start(
+            self._source_path,
+            self._duration,
+            self._ffmpeg_path,
+            on_done,
+            on_fail,
+        )
+
     def set_source_video(self, video_path: str | None, duration: float = 0.0):
-        self._source_path = video_path if video_path and Path(video_path).exists() else None
-        self._duration = max(0.0, float(duration or 0.0))
+        new_path = video_path if video_path and Path(video_path).exists() else None
+        new_duration = max(0.0, float(duration or 0.0))
+        if (
+            new_path
+            and new_path == self._source_path
+            and abs(new_duration - self._duration) < 0.001
+            and self.timeline_panel.timeline._filmstrip
+        ):
+            self.sync_from_panel()
+            return
+
+        self._source_path = new_path
+        self._duration = new_duration
         if not self._source_path or self._duration <= 0:
             self.preview_label.setText("Drop a video to set in/out on the timeline")
             self.preview_label.setPixmap(QPixmap())
@@ -168,6 +213,7 @@ class SequenceClipPreview(QWidget):
         self.timeline_panel.set_duration(self._duration)
         self.timeline_panel.set_enabled(True)
         self.sync_from_panel()
+        self._load_timeline_media()
         self._schedule_render()
 
     def refresh_bounds(self):
@@ -300,7 +346,21 @@ class SequenceClipPreview(QWidget):
                 self.preview_label.setPixmap(QPixmap())
                 return
 
-            pixmap = QPixmap(str(temp_path))
+            display_path = temp_path
+            display_cs = self._panel.sequence_preview_display_combo.currentText()
+            if display_cs not in {"Raw (No Conversion)", "Off", ""}:
+                ocio_out = Path(tempfile.gettempdir()) / f"mc_seq_preview_ocio_{os.getpid()}.jpg"
+                settings = getattr(self, "_preview_settings", {})
+                if self._preview_color.apply_display_transform(
+                    str(temp_path),
+                    str(ocio_out),
+                    input_colorspace=PreviewColorProcessor.DEFAULT_INPUT,
+                    display_colorspace=display_cs,
+                    settings=settings,
+                ):
+                    display_path = ocio_out
+
+            pixmap = QPixmap(str(display_path))
             if pixmap.isNull():
                 self.preview_label.setText("Preview unavailable")
                 return
@@ -322,10 +382,14 @@ class SequenceClipPreview(QWidget):
             self.preview_label.setText("Preview unavailable")
             self.preview_label.setPixmap(QPixmap())
         finally:
-            try:
-                temp_path.unlink(missing_ok=True)
-            except Exception:
-                pass
+            for candidate in (
+                temp_path,
+                Path(tempfile.gettempdir()) / f"mc_seq_preview_ocio_{os.getpid()}.jpg",
+            ):
+                try:
+                    candidate.unlink(missing_ok=True)
+                except Exception:
+                    pass
 
 
 class ConversionPanel(QWidget):
@@ -452,6 +516,7 @@ class ConversionPanel(QWidget):
     def __init__(self, mode: str = "video"):
         super().__init__()
         self.mode = mode
+        self._sequence_example_basename = "shot_v001"
         self.setup_ui()
     
     def setup_ui(self):
@@ -652,6 +717,67 @@ class ConversionPanel(QWidget):
         
         layout.addWidget(self.hw_card)
 
+        # Clip range (video file, audio extract, image sequence)
+        self.clip_card = SectionCard("Clip", "#f59e0b")
+
+        self.sequence_range_mode_combo = QComboBox()
+        self.sequence_range_mode_combo.setStyleSheet(self.COMBO_STYLE)
+        self.sequence_range_mode_combo.addItems(["Full Clip", "Time Range (seconds)", "Frame Range"])
+        self.sequence_range_mode_combo.currentTextChanged.connect(self.update_sequence_range_mode)
+        self.clip_card.add_row("Clip Range", self.sequence_range_mode_combo)
+
+        self.sequence_start_frame_spin = QSpinBox()
+        self.sequence_start_frame_spin.setStyleSheet(self.SPINBOX_STYLE)
+        self.sequence_start_frame_spin.setRange(1, 1_000_000)
+        self.sequence_start_frame_spin.setValue(1001)
+        self.sequence_start_frame_spin.valueChanged.connect(self._update_sequence_naming_preview)
+        self.sequence_start_frame_row = self.clip_card.add_row("Start Frame", self.sequence_start_frame_spin)
+
+        self.sequence_end_frame_spin = QSpinBox()
+        self.sequence_end_frame_spin.setStyleSheet(self.SPINBOX_STYLE)
+        self.sequence_end_frame_spin.setRange(1, 1_000_000)
+        self.sequence_end_frame_spin.setValue(1001)
+        self.sequence_end_frame_row = self.clip_card.add_row("End Frame", self.sequence_end_frame_spin)
+
+        self.sequence_start_time_spin = QDoubleSpinBox()
+        self.sequence_start_time_spin.setStyleSheet(self.SPINBOX_STYLE)
+        self.sequence_start_time_spin.setDecimals(3)
+        self.sequence_start_time_spin.setRange(0.0, 86_400.0)
+        self.sequence_start_time_spin.setSingleStep(0.25)
+        self.sequence_start_time_spin.setValue(0.0)
+        self.sequence_start_time_spin.setSuffix(" s")
+        self.sequence_start_time_row = self.clip_card.add_row("Start Time", self.sequence_start_time_spin)
+
+        self.sequence_end_time_spin = QDoubleSpinBox()
+        self.sequence_end_time_spin.setStyleSheet(self.SPINBOX_STYLE)
+        self.sequence_end_time_spin.setDecimals(3)
+        self.sequence_end_time_spin.setRange(0.0, 86_400.0)
+        self.sequence_end_time_spin.setSingleStep(0.25)
+        self.sequence_end_time_spin.setValue(10.0)
+        self.sequence_end_time_spin.setSuffix(" s")
+        self.sequence_end_time_row = self.clip_card.add_row("End Time", self.sequence_end_time_spin)
+
+        self.sequence_preview_display_combo = QComboBox()
+        self.sequence_preview_display_combo.setStyleSheet(self.COMBO_STYLE)
+        self.sequence_preview_display_combo.addItems([
+            "sRGB - Display",
+            "Rec.1886 Rec.709 - Display",
+            "Rec.1886 Rec.2020 - Display",
+            "Rec.2100-PQ - Display",
+            "Rec.2100-HLG - Display",
+            "Raw (No Conversion)",
+        ])
+        self.sequence_preview_display_row = self.clip_card.add_row(
+            "Preview Display", self.sequence_preview_display_combo
+        )
+
+        self.sequence_clip_preview = SequenceClipPreview(self)
+        self.clip_card.add_widget(self.sequence_clip_preview)
+
+        layout.addWidget(self.clip_card)
+        layout.removeWidget(self.clip_card)
+        layout.insertWidget(1, self.clip_card)
+
         # Image sequence card
         self.sequence_card = SectionCard("Image Sequence", "#06b6d4")
 
@@ -659,6 +785,7 @@ class ConversionPanel(QWidget):
         self.sequence_format_combo.setStyleSheet(self.COMBO_STYLE)
         self.sequence_format_combo.addItems(["JPEG", "PNG", "EXR"])
         self.sequence_format_combo.currentTextChanged.connect(self.update_sequence_format_options)
+        self.sequence_format_combo.currentTextChanged.connect(self._update_sequence_naming_preview)
         self.sequence_card.add_row("Format", self.sequence_format_combo)
 
         self.sequence_colorspace_combo = QComboBox()
@@ -673,48 +800,34 @@ class ConversionPanel(QWidget):
         self.sequence_colorspace_combo.setCurrentText("ACEScg")
         self.sequence_colorspace_row = self.sequence_card.add_row("Output CS", self.sequence_colorspace_combo)
 
-        self.sequence_range_mode_combo = QComboBox()
-        self.sequence_range_mode_combo.setStyleSheet(self.COMBO_STYLE)
-        self.sequence_range_mode_combo.addItems(["Full Clip", "Time Range (seconds)", "Frame Range"])
-        self.sequence_range_mode_combo.currentTextChanged.connect(self.update_sequence_range_mode)
-        self.sequence_card.add_row("Clip Range", self.sequence_range_mode_combo)
+        self.sequence_frame_padding_combo = QComboBox()
+        self.sequence_frame_padding_combo.setStyleSheet(self.COMBO_STYLE)
+        self.sequence_frame_padding_combo.addItems(["4 (%04d)", "5 (%05d)", "6 (%06d)", "7 (%07d)", "8 (%08d)"])
+        self.sequence_frame_padding_combo.currentIndexChanged.connect(self._update_sequence_naming_preview)
+        self.sequence_card.add_row("Frame Padding", self.sequence_frame_padding_combo)
 
-        self.sequence_start_frame_spin = QSpinBox()
-        self.sequence_start_frame_spin.setStyleSheet(self.SPINBOX_STYLE)
-        self.sequence_start_frame_spin.setRange(1, 1_000_000)
-        self.sequence_start_frame_spin.setValue(1001)
-        self.sequence_card.add_row("Start Frame", self.sequence_start_frame_spin)
+        self.sequence_filename_template_edit = QLineEdit()
+        self.sequence_filename_template_edit.setStyleSheet(self.INPUT_STYLE)
+        self.sequence_filename_template_edit.setPlaceholderText(default_filename_template())
+        self.sequence_filename_template_edit.setText(default_filename_template())
+        self.sequence_filename_template_edit.textChanged.connect(self._update_sequence_naming_preview)
+        self.sequence_card.add_row("Name Template", self.sequence_filename_template_edit)
 
-        self.sequence_end_frame_spin = QSpinBox()
-        self.sequence_end_frame_spin.setStyleSheet(self.SPINBOX_STYLE)
-        self.sequence_end_frame_spin.setRange(1, 1_000_000)
-        self.sequence_end_frame_spin.setValue(1001)
-        self.sequence_card.add_row("End Frame", self.sequence_end_frame_spin)
+        self.sequence_naming_preview_label = QLabel("Example: —")
+        self.sequence_naming_preview_label.setStyleSheet("color: #777; font-size: 11px;")
+        self.sequence_naming_preview_label.setWordWrap(True)
+        self.sequence_card.add_widget(self.sequence_naming_preview_label)
 
-        self.sequence_start_time_spin = QDoubleSpinBox()
-        self.sequence_start_time_spin.setStyleSheet(self.SPINBOX_STYLE)
-        self.sequence_start_time_spin.setDecimals(3)
-        self.sequence_start_time_spin.setRange(0.0, 86_400.0)
-        self.sequence_start_time_spin.setSingleStep(0.25)
-        self.sequence_start_time_spin.setValue(0.0)
-        self.sequence_start_time_spin.setSuffix(" s")
-        self.sequence_card.add_row("Start Time", self.sequence_start_time_spin)
-
-        self.sequence_end_time_spin = QDoubleSpinBox()
-        self.sequence_end_time_spin.setStyleSheet(self.SPINBOX_STYLE)
-        self.sequence_end_time_spin.setDecimals(3)
-        self.sequence_end_time_spin.setRange(0.0, 86_400.0)
-        self.sequence_end_time_spin.setSingleStep(0.25)
-        self.sequence_end_time_spin.setValue(10.0)
-        self.sequence_end_time_spin.setSuffix(" s")
-        self.sequence_card.add_row("End Time", self.sequence_end_time_spin)
-
-        self.sequence_clip_preview = SequenceClipPreview(self)
-        self.sequence_card.add_widget(self.sequence_clip_preview)
+        template_hint = QLabel("Tokens: {prefix} {basename} {suffix} {frame} {ext}")
+        template_hint.setStyleSheet("color: #555; font-size: 10px;")
+        template_hint.setWordWrap(True)
+        self.sequence_card.add_widget(template_hint)
 
         layout.addWidget(self.sequence_card)
-        layout.removeWidget(self.sequence_card)
-        layout.insertWidget(1, self.sequence_card)
+
+        self.sequence_preview_display_combo.currentTextChanged.connect(
+            lambda: self.sequence_clip_preview._schedule_render()
+        )
 
         # Video quick presets card
         self.video_presets_card = SectionCard("Quick Presets", "#8b5cf6")
@@ -794,12 +907,14 @@ class ConversionPanel(QWidget):
         self.suffix_edit = QLineEdit()
         self.suffix_edit.setStyleSheet(self.INPUT_STYLE)
         self.suffix_edit.setPlaceholderText("_converted")
+        self.suffix_edit.textChanged.connect(self._update_sequence_naming_preview)
         output_card.add_row("Suffix", self.suffix_edit)
         
         layout.addWidget(output_card)
         self.update_sequence_range_mode(self.sequence_range_mode_combo.currentText())
         self.update_sequence_format_options(self.sequence_format_combo.currentText())
         self.update_video_mode_options(self.video_output_mode_combo.currentText())
+        self._update_sequence_naming_preview()
     
     def setup_image_ui(self, layout: QVBoxLayout):
         """Set up image conversion options."""
@@ -1237,6 +1352,8 @@ class ConversionPanel(QWidget):
         self.resolution_card.setVisible(is_video_file)
         self.hw_card.setVisible(is_video_file)
         self.video_presets_card.setVisible(is_sequence)
+        uses_clip = is_sequence or is_video_file or is_audio_only
+        self.clip_card.setVisible(uses_clip)
         self.sequence_card.setVisible(is_sequence)
         self._sync_video_sequence_suffix()
         self.update_audio_options("MP3" if is_audio_only else self.audio_codec_combo.currentText())
@@ -1266,6 +1383,33 @@ class ConversionPanel(QWidget):
             value = 192
         return max(32, min(1024, value))
 
+    def set_sequence_example_basename(self, basename: str):
+        self._sequence_example_basename = (basename or "shot_v001").strip() or "shot_v001"
+        self._update_sequence_naming_preview()
+
+    def get_sequence_frame_padding(self) -> int:
+        text = self.sequence_frame_padding_combo.currentText()
+        try:
+            return int(text.split("(")[0].strip())
+        except Exception:
+            return 4
+
+    def _update_sequence_naming_preview(self, *_):
+        if not hasattr(self, "sequence_naming_preview_label"):
+            return
+        ext_map = {"JPEG": "jpg", "PNG": "png", "EXR": "exr"}
+        ext = ext_map.get(self.sequence_format_combo.currentText(), "png")
+        basename = getattr(self, "_sequence_example_basename", "shot_v001")
+        settings = {
+            "suffix": self.suffix_edit.text().strip() or "_frames",
+            "sequence_frame_padding": self.get_sequence_frame_padding(),
+            "sequence_filename_template": self.sequence_filename_template_edit.text().strip()
+            or default_filename_template(),
+            "sequence_start_frame": self.sequence_start_frame_spin.value(),
+        }
+        example = preview_sequence_filename(basename, ext, settings)
+        self.sequence_naming_preview_label.setText(f"Example: {example}")
+
     def _preview_output_fps(self) -> float:
         """Resolve fps used by sequence preview and frame-range clipping."""
         selected_fps = self.fps_combo.currentText()
@@ -1282,10 +1426,15 @@ class ConversionPanel(QWidget):
         """Update scrub preview for the current clip settings."""
         if not hasattr(self, "sequence_clip_preview"):
             return
+        preview = self.sequence_clip_preview
         if video_path is not None:
-            self.sequence_clip_preview.set_source_video(video_path, duration)
+            if video_path != getattr(preview, "_source_path", None):
+                preview.set_source_video(video_path, duration)
+            else:
+                preview._duration = max(0.0, float(duration or 0.0))
+                preview.sync_from_panel()
         else:
-            self.sequence_clip_preview.refresh_bounds()
+            preview.refresh_bounds()
 
     def sync_sequence_timeline_from_panel(self):
         """Sync timeline handles from spinbox values."""
@@ -1528,6 +1677,10 @@ class ConversionPanel(QWidget):
                 "sequence_start_time": self.sequence_start_time_spin.value(),
                 "sequence_end_time": self.sequence_end_time_spin.value(),
                 "sequence_start_number": self.sequence_start_frame_spin.value(),
+                "sequence_frame_padding": self.get_sequence_frame_padding(),
+                "sequence_filename_template": self.sequence_filename_template_edit.text().strip()
+                or default_filename_template(),
+                "sequence_preview_display": self.sequence_preview_display_combo.currentText(),
                 "output_path": self.output_path.text(),
                 "suffix": self.suffix_edit.text() or default_suffix
             }

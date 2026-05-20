@@ -1,25 +1,27 @@
 """
-Timeline range widget with in/out handles and playhead (editor-style).
+Timeline range widget with in/out handles, filmstrip, and waveform.
 """
 from __future__ import annotations
 
 from PyQt6.QtCore import Qt, pyqtSignal, QRectF
-from PyQt6.QtGui import QPainter, QColor, QPen, QBrush, QFont
+from PyQt6.QtGui import QPainter, QColor, QPen, QBrush, QFont, QPixmap
 from PyQt6.QtWidgets import QWidget, QVBoxLayout, QLabel
 
 
 class TimelineRangeWidget(QWidget):
-    """Dual-handle timeline for setting clip in/out and scrubbing preview."""
+    """Dual-handle timeline with filmstrip thumbnails and audio waveform."""
 
     range_changed = pyqtSignal(float, float)
     playhead_changed = pyqtSignal(float)
 
     HANDLE_WIDTH = 10
     MIN_GAP_SECONDS = 0.04
+    FILMSTRIP_HEIGHT = 46
+    WAVEFORM_HEIGHT = 30
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setMinimumHeight(52)
+        self.setMinimumHeight(120)
         self.setMouseTracking(True)
         self.setCursor(Qt.CursorShape.ArrowCursor)
 
@@ -35,11 +37,22 @@ class TimelineRangeWidget(QWidget):
         self._drag_start = 0.0
         self._drag_end = 0.0
 
+        self._filmstrip: list[tuple[float, QPixmap]] = []
+        self._waveform: list[float] = []
+
     def set_enabled(self, enabled: bool):
         self._enabled = enabled
         self.setEnabled(enabled)
         if not enabled:
             self._drag_mode = None
+        self.update()
+
+    def set_filmstrip(self, frames: list[tuple[float, QPixmap]] | None):
+        self._filmstrip = list(frames or [])
+        self.update()
+
+    def set_waveform(self, peaks: list[float] | None):
+        self._waveform = list(peaks or [])
         self.update()
 
     def set_duration(self, duration: float):
@@ -71,7 +84,7 @@ class TimelineRangeWidget(QWidget):
         self._playhead = min(max(self._playhead, self._start), self._end)
         self._updating = False
         self.update()
-        if emit and not self._updating:
+        if emit:
             self.range_changed.emit(self._start, self._end)
 
     def set_playhead(self, time_sec: float, *, emit: bool = True):
@@ -91,45 +104,60 @@ class TimelineRangeWidget(QWidget):
     def get_playhead(self) -> float:
         return self._playhead
 
-    def _track_rect(self) -> QRectF:
+    def _content_rect(self) -> QRectF:
         margin = 8
         handle = self.HANDLE_WIDTH
+        top = self.FILMSTRIP_HEIGHT + self.WAVEFORM_HEIGHT + 6
         return QRectF(
             margin + handle / 2,
-            14,
+            top,
             max(1.0, self.width() - 2 * margin - handle),
             22,
         )
 
-    def _time_to_x(self, t: float) -> float:
-        track = self._track_rect()
+    def _filmstrip_rect(self) -> QRectF:
+        margin = 8
+        return QRectF(margin, 4, max(1.0, self.width() - 2 * margin), self.FILMSTRIP_HEIGHT)
+
+    def _waveform_rect(self) -> QRectF:
+        margin = 8
+        return QRectF(
+            margin,
+            self.FILMSTRIP_HEIGHT + 4,
+            max(1.0, self.width() - 2 * margin),
+            self.WAVEFORM_HEIGHT,
+        )
+
+    def _time_to_x(self, t: float, rect: QRectF | None = None) -> float:
+        track = rect or self._content_rect()
         if self._duration <= 0:
             return track.left()
         ratio = min(1.0, max(0.0, t / self._duration))
         return track.left() + ratio * track.width()
 
     def _x_to_time(self, x: float) -> float:
-        track = self._track_rect()
+        track = self._content_rect()
         if track.width() <= 0 or self._duration <= 0:
             return 0.0
         ratio = min(1.0, max(0.0, (x - track.left()) / track.width()))
         return ratio * self._duration
 
-    def _hit_zone(self, pos_x: float) -> str:
+    def _hit_zone(self, pos_x: float, pos_y: float) -> str:
         if not self._enabled or self._duration <= 0:
             return "none"
-        xs = self._time_to_x(self._start)
-        xe = self._time_to_x(self._end)
-        xp = self._time_to_x(self._playhead)
+        track = self._content_rect()
+        xs = self._time_to_x(self._start, track)
+        xe = self._time_to_x(self._end, track)
+        xp = self._time_to_x(self._playhead, track)
         threshold = 8
 
         if abs(pos_x - xs) <= threshold:
             return "in"
         if abs(pos_x - xe) <= threshold:
             return "out"
-        if abs(pos_x - xp) <= threshold and self._start < xp < self._end:
+        if abs(pos_x - xp) <= threshold:
             return "playhead"
-        if xs < pos_x < xe:
+        if xs < pos_x < xe and track.top() <= pos_y <= track.bottom() + 6:
             return "range"
         return "scrub"
 
@@ -137,8 +165,15 @@ class TimelineRangeWidget(QWidget):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
 
-        track = self._track_rect()
+        fs_rect = self._filmstrip_rect()
+        wf_rect = self._waveform_rect()
+        track = self._content_rect()
+
         painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(20, 20, 20))
+        painter.drawRoundedRect(fs_rect, 4, 4)
+        painter.drawRoundedRect(wf_rect, 4, 4)
+
         painter.setBrush(QColor(32, 32, 32))
         painter.drawRoundedRect(track, 4, 4)
 
@@ -147,27 +182,66 @@ class TimelineRangeWidget(QWidget):
             painter.drawText(track, Qt.AlignmentFlag.AlignCenter, "No clip loaded")
             return
 
-        xs = self._time_to_x(self._start)
-        xe = self._time_to_x(self._end)
-        xp = self._time_to_x(self._playhead)
+        # Filmstrip
+        if self._filmstrip:
+            slot_w = fs_rect.width() / len(self._filmstrip)
+            for index, (t, pixmap) in enumerate(self._filmstrip):
+                x = fs_rect.left() + index * slot_w
+                target = QRectF(x + 1, fs_rect.top() + 1, max(2.0, slot_w - 2), fs_rect.height() - 2)
+                scaled = pixmap.scaled(
+                    int(target.width()),
+                    int(target.height()),
+                    Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+                    Qt.TransformationMode.SmoothTransformation,
+                )
+                painter.drawPixmap(int(target.left()), int(target.top()), scaled)
+        else:
+            painter.setPen(QColor(70, 70, 70))
+            painter.drawText(fs_rect, Qt.AlignmentFlag.AlignCenter, "Filmstrip loading…")
 
-        # Selected region
+        # Waveform
+        if self._waveform:
+            mid_y = wf_rect.center().y()
+            step = wf_rect.width() / max(1, len(self._waveform) - 1)
+            painter.setPen(QPen(QColor(80, 160, 255, 180), 1))
+            for i, peak in enumerate(self._waveform):
+                x = wf_rect.left() + i * step
+                h = peak * (wf_rect.height() * 0.45)
+                painter.drawLine(int(x), int(mid_y - h), int(x), int(mid_y + h))
+        else:
+            painter.setPen(QColor(55, 55, 55))
+            painter.drawText(wf_rect, Qt.AlignmentFlag.AlignCenter, "No audio")
+
+        xs = self._time_to_x(self._start, track)
+        xe = self._time_to_x(self._end, track)
+        xp = self._time_to_x(self._playhead, track)
+
+        # Highlight in/out on filmstrip + waveform
+        for rect in (fs_rect, wf_rect):
+            sel = QRectF(xs, rect.top(), max(2.0, xe - xs), rect.height())
+            painter.setBrush(QColor(74, 158, 255, 45))
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.drawRect(sel)
+            painter.setBrush(QColor(0, 0, 0, 90))
+            if xs > rect.left():
+                painter.drawRect(QRectF(rect.left(), rect.top(), xs - rect.left(), rect.height()))
+            if xe < rect.right():
+                painter.drawRect(QRectF(xe, rect.top(), rect.right() - xe, rect.height()))
+
         sel = QRectF(xs, track.top(), max(2.0, xe - xs), track.height())
         painter.setBrush(QColor(74, 158, 255, 90))
         painter.drawRoundedRect(sel, 3, 3)
 
-        # Dimmed outside regions
         painter.setBrush(QColor(0, 0, 0, 110))
         if xs > track.left():
             painter.drawRect(QRectF(track.left(), track.top(), xs - track.left(), track.height()))
         if xe < track.right():
             painter.drawRect(QRectF(xe, track.top(), track.right() - xe, track.height()))
 
-        # Playhead
+        # Playhead across all rows
         painter.setPen(QPen(QColor(255, 180, 60), 2))
-        painter.drawLine(int(xp), int(track.top() - 2), int(xp), int(track.bottom() + 2))
+        painter.drawLine(int(xp), int(fs_rect.top()), int(xp), int(track.bottom() + 2))
 
-        # In / out handles
         handle_h = track.height() + 6
         for x, color in ((xs, QColor(74, 158, 255)), (xe, QColor(16, 185, 129))):
             handle_rect = QRectF(x - self.HANDLE_WIDTH / 2, track.top() - 3, self.HANDLE_WIDTH, handle_h)
@@ -175,7 +249,6 @@ class TimelineRangeWidget(QWidget):
             painter.setPen(QPen(QColor(220, 220, 220), 1))
             painter.drawRoundedRect(handle_rect, 3, 3)
 
-        # Time labels
         font = QFont()
         font.setPointSize(8)
         painter.setFont(font)
@@ -200,12 +273,13 @@ class TimelineRangeWidget(QWidget):
         if not self._enabled or self._duration <= 0 or event.button() != Qt.MouseButton.LeftButton:
             return
         x = event.position().x()
-        zone = self._hit_zone(x)
+        y = event.position().y()
+        zone = self._hit_zone(x, y)
         self._drag_mode = zone
         self._drag_anchor_x = x
         self._drag_start = self._start
         self._drag_end = self._end
-        if zone == "scrub":
+        if zone in {"scrub", "playhead"}:
             t = self._x_to_time(x)
             t = min(max(t, self._start), self._end)
             self.set_playhead(t)
@@ -216,9 +290,10 @@ class TimelineRangeWidget(QWidget):
             return
         x = event.position().x()
 
+        y = event.position().y()
         if self._drag_mode is None:
-            zone = self._hit_zone(x)
-            if zone == "in" or zone == "out":
+            zone = self._hit_zone(x, y)
+            if zone in {"in", "out"}:
                 self.setCursor(Qt.CursorShape.SizeHorCursor)
             elif zone in {"playhead", "scrub", "range"}:
                 self.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -233,16 +308,13 @@ class TimelineRangeWidget(QWidget):
         min_gap = max(self.MIN_GAP_SECONDS, 1.0 / 120.0)
 
         if self._drag_mode == "in":
-            new_start = min(t, self._drag_end - min_gap)
-            new_start = max(0.0, new_start)
-            self.set_range(new_start, self._drag_end, emit=True)
+            new_start = max(0.0, min(t, self._drag_end - min_gap))
+            self.set_range(new_start, self._end, emit=True)
         elif self._drag_mode == "out":
-            new_end = max(t, self._drag_start + min_gap)
-            new_end = min(self._duration, new_end)
-            self.set_range(self._drag_start, new_end, emit=True)
+            new_end = min(self._duration, max(t, self._start + min_gap))
+            self.set_range(self._start, new_end, emit=True)
         elif self._drag_mode == "range":
             dt = self._x_to_time(x) - self._x_to_time(self._drag_anchor_x)
-            length = self._drag_end - self._drag_start
             new_start = self._drag_start + dt
             new_end = self._drag_end + dt
             if new_start < 0:
@@ -333,3 +405,9 @@ class TimelineRangePanel(QWidget):
     def set_enabled(self, enabled: bool):
         self.timeline.set_enabled(enabled)
         self._update_labels()
+
+    def set_filmstrip(self, frames: list[tuple[float, QPixmap]] | None):
+        self.timeline.set_filmstrip(frames)
+
+    def set_waveform(self, peaks: list[float] | None):
+        self.timeline.set_waveform(peaks)

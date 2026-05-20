@@ -10,6 +10,11 @@ from typing import Optional, Callable
 from dataclasses import dataclass
 
 from ..core.process_utils import build_external_tool_env, windows_creation_flags
+from ..core.sequence_naming import (
+    build_sequence_output_pattern,
+    build_sequence_stem,
+    sequence_exists,
+)
 
 @dataclass
 class VideoSettings:
@@ -140,27 +145,82 @@ class VideoConverter:
             counter += 1
 
     @staticmethod
-    def _resolve_sequence_prefix_collision(output_dir: Path, prefix: str, ext: str, policy: str) -> tuple[str | None, bool]:
-        """Resolve image-sequence prefix collisions based on user policy."""
-        existing = any(output_dir.glob(f"{prefix}.*.{ext}"))
-        if not existing:
-            return prefix, False
+    def _resolve_sequence_prefix_collision(
+        output_dir: Path,
+        input_stem: str,
+        ext: str,
+        settings: dict,
+        policy: str,
+    ) -> tuple[str | None, bool, str | None]:
+        """
+        Resolve image-sequence collisions based on user policy.
+
+        Returns (resolved_prefix, skip_existing, output_pattern).
+        """
+        prefix = build_sequence_stem(settings, input_stem)
+        pattern = build_sequence_output_pattern(output_dir, input_stem, ext, settings, prefix)
+
+        if not sequence_exists(output_dir, pattern):
+            return prefix, False, pattern
 
         if policy == "Overwrite":
-            return prefix, False
+            return prefix, False, pattern
         if policy == "Skip Existing":
-            return None, True
+            return None, True, pattern
 
         counter = 1
         while True:
             candidate = f"{prefix}_{counter:03d}"
-            if not any(output_dir.glob(f"{candidate}.*.{ext}")):
-                return candidate, False
+            candidate_pattern = build_sequence_output_pattern(
+                output_dir, input_stem, ext, settings, candidate
+            )
+            if not sequence_exists(output_dir, candidate_pattern):
+                return candidate, False, candidate_pattern
             counter += 1
 
-    def build_ffmpeg_command(self, input_path: str, output_path: str, settings: dict) -> list:
+    def _build_ffmpeg_input_section(
+        self,
+        input_path: str,
+        settings: dict,
+        media_info: dict | None = None,
+    ) -> tuple[list[str], dict, str | None]:
+        """Build ``-ss``, ``-i``, ``-t`` for optional clip trimming. Returns (args, clip, error)."""
+        if media_info is None:
+            media_info = self.get_media_info(input_path)
+
+        clip = settings.get("_sequence_clip")
+        if clip is None:
+            clip = self.resolve_sequence_clip(settings, media_info)
+
+        range_mode = settings.get("sequence_range_mode", "Full Clip")
+        if range_mode != "Full Clip" and not clip.get("valid"):
+            if range_mode == "Frame Range":
+                return [], clip, "Clip frame range is invalid (End Frame must be >= Start Frame)."
+            return [], clip, "Clip time range is invalid (End Time must be greater than Start Time)."
+
+        segment: list[str] = []
+        start_time = float(clip.get("start_time", 0.0))
+        duration = float(clip.get("duration", 0.0))
+        if start_time > 0:
+            segment.extend(["-ss", f"{start_time:.6f}"])
+        segment.extend(["-i", input_path])
+        if range_mode != "Full Clip" and duration > 0:
+            segment.extend(["-t", f"{duration:.6f}"])
+        return segment, clip, None
+
+    def build_ffmpeg_command(
+        self,
+        input_path: str,
+        output_path: str,
+        settings: dict,
+        media_info: dict | None = None,
+    ) -> list:
         """Build FFmpeg command from settings."""
-        cmd = [self.ffmpeg_path, "-y", "-i", input_path]
+        input_args, _clip, clip_error = self._build_ffmpeg_input_section(input_path, settings, media_info)
+        if clip_error:
+            raise ValueError(clip_error)
+
+        cmd = [self.ffmpeg_path, "-y", *input_args]
 
         if settings.get("output_mode") == "Audio Only (MP3)":
             cmd.extend(["-vn", "-c:a", self.AUDIO_CODECS["MP3"]])
@@ -409,20 +469,28 @@ class VideoConverter:
                 f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2"
             )
 
-        if filters:
-            cmd.extend(["-vf", ",".join(filters)])
-
         output_fps = float(clip.get("output_fps", 0.0) or 0.0)
         selected_fps = settings.get("fps", "Original")
+        fps_filter_value = None
         if selected_fps != "Original":
-            cmd.extend(["-r", selected_fps])
+            fps_filter_value = selected_fps
         elif output_fps > 0:
-            cmd.extend(["-r", f"{output_fps:g}"])
+            fps_filter_value = f"{output_fps:g}"
+
+        # Use fps filter for CFR output — avoids FFmpeg error when -r is combined with -vsync 0.
+        use_native_frame_timing = selected_fps == "Original"
+        if fps_filter_value and not use_native_frame_timing:
+            filters.append(f"fps={fps_filter_value}")
+
+        if filters:
+            cmd.extend(["-vf", ",".join(filters)])
 
         sequence_format = settings.get("sequence_format", "PNG")
         format_info = self.SEQUENCE_FORMATS.get(sequence_format, self.SEQUENCE_FORMATS["PNG"])
 
-        cmd.extend(["-start_number", str(start_number), "-an", "-vsync", "0", "-c:v", format_info["codec"]])
+        cmd.extend(["-start_number", str(start_number), "-an", "-c:v", format_info["codec"]])
+        if use_native_frame_timing:
+            cmd.extend(["-fps_mode", "passthrough"])
         if frame_count > 0:
             cmd.extend(["-frames:v", str(frame_count)])
 
@@ -734,12 +802,29 @@ class VideoConverter:
         output_path = resolved_path
 
         media_info = self.get_media_info(input_path)
-        try:
-            duration = float(media_info.get("format", {}).get("duration", 0))
-        except (ValueError, TypeError):
-            duration = 0
+        clip = self.resolve_sequence_clip(settings, media_info)
+        range_mode = settings.get("sequence_range_mode", "Full Clip")
+        if range_mode != "Full Clip" and not clip.get("valid"):
+            if range_mode == "Frame Range":
+                message = "Clip frame range is invalid (End Frame must be >= Start Frame)."
+            else:
+                message = "Clip time range is invalid (End Time must be greater than Start Time)."
+            return {"success": False, "output_path": None, "error": message}
 
-        cmd = self.build_ffmpeg_command(input_path, str(output_path), settings)
+        cmd_settings = settings.copy()
+        cmd_settings["_sequence_clip"] = clip
+        duration = float(clip.get("duration", 0.0))
+        if duration <= 0:
+            try:
+                duration = float(media_info.get("format", {}).get("duration", 0))
+            except (ValueError, TypeError):
+                duration = 0
+
+        try:
+            cmd = self.build_ffmpeg_command(input_path, str(output_path), cmd_settings, media_info)
+        except ValueError as exc:
+            return {"success": False, "output_path": None, "error": str(exc)}
+
         result = self._run_ffmpeg_command(
             cmd,
             duration,
@@ -766,29 +851,26 @@ class VideoConverter:
 
         sequence_format = settings.get("sequence_format", "PNG")
         format_info = self.SEQUENCE_FORMATS.get(sequence_format, self.SEQUENCE_FORMATS["PNG"])
-        suffix = settings.get("suffix", "_frames")
-        sequence_prefix = f"{input_file.stem}{suffix}"
 
         collision_policy = settings.get("collision_policy", "Increment Filename")
-        resolved_prefix, skip_existing = self._resolve_sequence_prefix_collision(
+        resolved_prefix, skip_existing, output_pattern = self._resolve_sequence_prefix_collision(
             output_dir,
-            sequence_prefix,
+            input_file.stem,
             format_info["ext"],
+            settings,
             collision_policy,
         )
-        if skip_existing:
+        if skip_existing and output_pattern:
             return {
                 "success": True,
                 "skipped": True,
-                "output_path": str(output_dir / f"{sequence_prefix}.%04d.{format_info['ext']}"),
+                "output_path": output_pattern,
                 "output_dir": str(output_dir),
                 "message": "Skipped existing sequence",
                 "error": None,
             }
-        if not resolved_prefix:
+        if not resolved_prefix or not output_pattern:
             return {"success": False, "output_path": None, "error": "Failed to resolve sequence collision"}
-
-        output_pattern = str(output_dir / f"{resolved_prefix}.%04d.{format_info['ext']}")
 
         media_info = self.get_media_info(input_path)
         clip = self.resolve_sequence_clip(settings, media_info)
