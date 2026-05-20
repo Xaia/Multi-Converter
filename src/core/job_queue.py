@@ -30,6 +30,7 @@ class JobType(Enum):
     """Job type enumeration."""
     VIDEO = "video"
     IMAGE = "image"
+    EDIT = "edit"
 
 
 @dataclass
@@ -92,6 +93,7 @@ class JobQueue:
         # Converters (set externally)
         self.video_converter = None
         self.image_converter = None
+        self.edit_converter = None
     
     def set_video_converter(self, converter):
         """Set the video converter instance."""
@@ -100,6 +102,10 @@ class JobQueue:
     def set_image_converter(self, converter):
         """Set the image converter instance."""
         self.image_converter = converter
+
+    def set_edit_converter(self, converter):
+        """Set the edit tab converter instance."""
+        self.edit_converter = converter
     
     def on_job_started(self, callback: Callable[[Job], None]):
         """Set callback for job started event."""
@@ -287,6 +293,15 @@ class JobQueue:
                     raise RuntimeError("Video converter not set")
                 result = self.video_converter.convert(
                     job.input_path, 
+                    job.settings,
+                    progress_callback,
+                    cancel_callback=lambda: job.cancel_requested,
+                )
+            elif job.job_type == JobType.EDIT:
+                if self.edit_converter is None:
+                    raise RuntimeError("Edit converter not set")
+                result = self.edit_converter.convert(
+                    job.input_path,
                     job.settings,
                     progress_callback,
                     cancel_callback=lambda: job.cancel_requested,

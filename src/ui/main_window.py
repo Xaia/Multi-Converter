@@ -22,6 +22,7 @@ from pathlib import Path
 # Import converters before PyQt6 to avoid OCIO/Qt native import-order crash on Windows.
 from ..converters.video_converter import VideoConverter
 from ..converters.image_converter import ImageConverter
+from ..converters.edit_converter import EditConverter
 
 from PyQt6.QtWidgets import (
     QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, 
@@ -37,12 +38,15 @@ from PyQt6.QtGui import QAction, QMouseEvent, QDesktopServices, QColor, QBrush
 
 from .drop_area import DropArea
 from .conversion_panel import ConversionPanel
+from .edit_panel import EditPanel
+from .edit_segment_bar import EditSegmentBar
 
 from ..core.job_queue import JobQueue, JobType, JobStatus
 from ..core.logger import get_logger, get_log_path
 from ..core.color_detection import ColorSpaceDetector, DEFAULT_COLOR_DETECTION_SETTINGS
 from ..core.ocio_defaults import get_bundled_ocio_config_path
 from ..core.process_utils import build_external_tool_env, windows_creation_flags
+from .frameless_dialog import FramelessDialog
 
 class DraggableTitleBar(QWidget):
     """Custom draggable title bar for borderless window - Wayland compatible."""
@@ -266,31 +270,6 @@ class MainWindow(QMainWindow):
                 border-radius: 3px;
             }
             
-            QScrollArea {
-                border: none;
-                background: transparent;
-            }
-            
-            QScrollBar:vertical {
-                background: transparent;
-                width: 8px;
-                margin: 0;
-            }
-            
-            QScrollBar::handle:vertical {
-                background: #404040;
-                border-radius: 4px;
-                min-height: 40px;
-            }
-            
-            QScrollBar::handle:vertical:hover {
-                background: #505050;
-            }
-            
-            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
-                height: 0;
-            }
-            
             QStatusBar {
                 background: #1a1a1a;
                 color: #666;
@@ -337,9 +316,11 @@ class MainWindow(QMainWindow):
         # Initialize converters and job queue
         self.video_converter = VideoConverter()
         self.image_converter = ImageConverter()
+        self.edit_converter = EditConverter(self.video_converter)
         self.job_queue = JobQueue(max_workers=2)
         self.job_queue.set_video_converter(self.video_converter)
         self.job_queue.set_image_converter(self.image_converter)
+        self.job_queue.set_edit_converter(self.edit_converter)
         
         # Signals for thread-safe updates
         self.signals = ConversionSignals()
@@ -380,6 +361,15 @@ class MainWindow(QMainWindow):
         self.video_panel.fps_combo.currentTextChanged.connect(self._refresh_video_sequence_preview)
         self.video_panel.sequence_clip_preview.clip_range_changed.connect(
             self._on_sequence_clip_range_changed
+        )
+        self.edit_panel.source_loaded.connect(self._on_edit_source_loaded)
+        self.edit_panel.set_duration_probe(self._probe_edit_clip_duration)
+        self.edit_panel.assemble_editor.sync_requested.connect(
+            lambda: self.edit_panel.sync_from_drop_files(self.drop_area.get_files())
+        )
+        self.edit_segment_bar.mode_changed.connect(self.edit_panel.set_submode_index)
+        self.edit_panel.assemble_mode_requested.connect(
+            lambda: self.edit_segment_bar.set_current_index(1)
         )
         self._apply_tool_paths_from_settings()
         self._refresh_video_sequence_frame_defaults()
@@ -556,9 +546,16 @@ class MainWindow(QMainWindow):
         # Image conversion panel
         self.image_panel = ConversionPanel(mode="image")
         self.tab_widget.addTab(self.image_panel, "Image")
+
+        self.edit_panel = EditPanel()
+        self.tab_widget.addTab(self.edit_panel, "Edit")
         
         right_layout.addWidget(self.tab_widget)
-        
+
+        self.edit_segment_bar = EditSegmentBar(["Cut Shots", "Assemble"])
+        self.edit_segment_bar.setVisible(False)
+        right_layout.addWidget(self.edit_segment_bar)
+
         # Convert button and progress
         bottom_frame = QFrame()
         bottom_frame.setStyleSheet("QFrame { border: none; background: transparent; }")
@@ -793,11 +790,16 @@ class MainWindow(QMainWindow):
         self._set_profile_locked(False)
         self._set_conversion_idle("Conversion stopped by user")
 
+    def _convert_button_label(self) -> str:
+        if hasattr(self, "tab_widget") and self.tab_widget.currentIndex() == 2:
+            return "Run Edit"
+        return "Convert"
+
     def _set_conversion_idle(self, message: str):
         """Return conversion UI controls to idle state with a status message."""
         self.stop_btn.setEnabled(False)
         self.convert_btn.setEnabled(True)
-        self.convert_btn.setText("Convert")
+        self.convert_btn.setText(self._convert_button_label())
         self.progress_bar.setVisible(False)
         self.done_label.setVisible(False)
         self.statusbar.showMessage(message)
@@ -854,14 +856,33 @@ class MainWindow(QMainWindow):
         sequence_groups.sort(key=lambda g: g["files"][0].lower())
         return sequence_groups
 
-    def _on_input_files_changed(self, _files: list):
+    def _on_input_files_changed(self, files: list):
         """Refresh frame-number defaults when the input selection changes."""
         self._media_probe_cache.clear()
         self._refresh_video_sequence_frame_defaults()
+        if hasattr(self, "edit_panel"):
+            self.edit_panel.sync_from_drop_files(files)
 
-    def _on_tab_changed(self, _index: int):
-        """Refresh frame-number defaults when switching tabs."""
+    def _on_tab_changed(self, index: int):
+        """Refresh panel state when switching tabs."""
         self._refresh_video_sequence_frame_defaults()
+        is_edit = index == 2
+        if hasattr(self, "edit_segment_bar"):
+            self.edit_segment_bar.setVisible(is_edit)
+        if is_edit and hasattr(self, "edit_panel"):
+            self.convert_btn.setText("Run Edit")
+            ffmpeg_path = (
+                self.app_settings.get("tool_paths", {}).get("ffmpeg_path")
+                or self.video_converter.ffmpeg_path
+                or "ffmpeg"
+            ).strip()
+            self.edit_panel.set_ffmpeg_path(ffmpeg_path)
+            self.edit_panel.set_preview_settings(self._build_preview_ocio_settings())
+            self.edit_panel.sync_from_drop_files(self.drop_area.get_files())
+            if hasattr(self, "edit_segment_bar"):
+                self.edit_segment_bar.set_current_index(self.edit_panel.submode_index())
+        elif hasattr(self, "convert_btn"):
+            self.convert_btn.setText("Convert")
 
     @staticmethod
     def _parse_ffprobe_rate(rate_value: str) -> float:
@@ -958,6 +979,22 @@ class MainWindow(QMainWindow):
             return False
         mode = self.video_panel.video_output_mode_combo.currentText()
         return mode in ("Video File", "Image Sequence", "Audio Only (MP3)")
+
+    def _probe_edit_clip_duration(self, path: str) -> float:
+        media_info = self._get_cached_media_info(path)
+        if media_info.get("error"):
+            return 0.0
+        return self._get_clip_duration_seconds(media_info)
+
+    def _on_edit_source_loaded(self, path: str, duration: float):
+        """Probe source duration and refresh the edit timeline."""
+        if not path:
+            return
+        if duration <= 0:
+            media_info = self._get_cached_media_info(path)
+            duration = 0.0 if media_info.get("error") else self._get_clip_duration_seconds(media_info)
+        self.edit_panel._source_duration = duration
+        self.edit_panel._sync_viewer()
 
     def _on_sequence_clip_range_changed(self, *_args):
         """Update frame spinboxes when timeline in/out moves — without reloading filmstrip."""
@@ -1104,7 +1141,7 @@ class MainWindow(QMainWindow):
 
         ffmpeg_candidate = (settings.get("ffmpeg_path") or self.video_converter.ffmpeg_path or "ffmpeg").strip().strip("\"'")
         needs_ffmpeg = (
-            job_type == JobType.VIDEO
+            job_type in {JobType.VIDEO, JobType.EDIT}
             or settings.get("image_output_mode") == "Video (Sequence -> MP4)"
         )
         if needs_ffmpeg:
@@ -1160,8 +1197,12 @@ class MainWindow(QMainWindow):
         if metadata_policy not in {"Preserve", "Strip"}:
             errors.append(f"Unsupported metadata policy: {metadata_policy}")
 
-        if not files:
+        if not files and job_type != JobType.EDIT:
             errors.append("No input files selected.")
+
+        if job_type == JobType.EDIT:
+            for msg in settings.get("_edit_validation_errors") or []:
+                errors.append(msg)
 
         return errors, warnings
 
@@ -1256,12 +1297,15 @@ class MainWindow(QMainWindow):
 
     def start_conversion(self):
         """Start the conversion process."""
+        current_tab = self.tab_widget.currentIndex()
+        if current_tab == 2:
+            self._start_edit_workflow()
+            return
+
         files = self.drop_area.get_files()
         if not files:
             self.statusbar.showMessage("No files to convert")
             return
-
-        current_tab = self.tab_widget.currentIndex()
         tool_paths = self.app_settings.get("tool_paths", {})
         conversion_policy = self.app_settings.get("conversion", {})
         strict_preflight = bool(conversion_policy.get("strict_preflight", True))
@@ -1400,6 +1444,122 @@ class MainWindow(QMainWindow):
         self._refresh_jobs_summary()
         self.job_queue.start()
         self.statusbar.showMessage(f"Converting {target_count} {target_label}...")
+
+    def _start_edit_workflow(self):
+        """Run cut-shots or assemble workflow from the Edit tab."""
+        ffmpeg_path = (
+            self.app_settings.get("tool_paths", {}).get("ffmpeg_path")
+            or self.video_converter.ffmpeg_path
+            or "ffmpeg"
+        ).strip()
+        self.edit_panel.set_ffmpeg_path(ffmpeg_path)
+        self.edit_converter.set_ffmpeg_path(ffmpeg_path)
+        self.edit_panel.set_preview_settings(self._build_preview_ocio_settings())
+
+        validation_errors = self.edit_panel.validate()
+        settings = {
+            "ffmpeg_path": ffmpeg_path,
+            "_edit_validation_errors": validation_errors,
+        }
+        preflight_errors, preflight_warnings = self._run_preflight(
+            files=[],
+            job_type=JobType.EDIT,
+            settings=settings,
+        )
+        if preflight_errors:
+            QMessageBox.critical(
+                self,
+                "Preflight Failed",
+                "Cannot start edit:\n\n" + "\n".join(f"• {msg}" for msg in preflight_errors),
+            )
+            self.statusbar.showMessage("Preflight failed")
+            return
+
+        conversion_policy = self.app_settings.get("conversion", {})
+        strict_preflight = bool(conversion_policy.get("strict_preflight", True))
+        if preflight_warnings and strict_preflight:
+            reply = QMessageBox.question(
+                self,
+                "Preflight Warnings",
+                "Preflight found warnings:\n\n"
+                + "\n".join(f"• {msg}" for msg in preflight_warnings)
+                + "\n\nContinue anyway?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                return
+
+        self._conversion_start_time = time.time()
+        self._failed_jobs = []
+        self._current_run_job_ids = []
+        self._active_job_ids.clear()
+        self.done_label.setVisible(False)
+        self.progress_bar.setVisible(True)
+        self.progress_bar.setValue(0)
+        self.convert_btn.setEnabled(False)
+        self.convert_btn.setText("Editing...")
+        self.stop_btn.setEnabled(True)
+        self.statusbar.showMessage("Running edit...")
+        self._set_profile_locked(True)
+        self.job_queue.clear_all()
+
+        workflow = self.edit_panel.get_workflow_mode()
+        if workflow == "cut":
+            job_settings_list = self.edit_panel.build_cut_jobs()
+            for job_settings in job_settings_list:
+                job_settings["ffmpeg_path"] = ffmpeg_path
+                source = job_settings.get("edit_source_path") or self.edit_panel._source_path
+                job_id = self.job_queue.add_job(source, JobType.EDIT, job_settings)
+                self._current_run_job_ids.append(job_id)
+                self._active_job_ids.add(job_id)
+                shot_name = job_settings.get("edit_shot", {}).get("name", "shot")
+                self._job_records[job_id] = {
+                    "id": job_id,
+                    "input_path": source,
+                    "input_name": f"{shot_name} ← {Path(source).name}",
+                    "status": "pending",
+                    "progress": 0.0,
+                    "message": "",
+                    "output_path": None,
+                    "error": None,
+                    "job_type": JobType.EDIT.value,
+                    "settings": job_settings.copy(),
+                    "started_at": None,
+                    "finished_at": None,
+                }
+                self._add_job_row(job_id, source)
+            target_count = len(job_settings_list)
+            target_label = "shot(s)"
+        else:
+            assemble_settings = self.edit_panel.get_assemble_settings()
+            assemble_settings["ffmpeg_path"] = ffmpeg_path
+            clips = assemble_settings.get("assemble_clips") or []
+            first_clip = clips[0]
+            job_id = self.job_queue.add_job(first_clip, JobType.EDIT, assemble_settings)
+            self._current_run_job_ids.append(job_id)
+            self._active_job_ids.add(job_id)
+            self._job_records[job_id] = {
+                "id": job_id,
+                "input_path": first_clip,
+                "input_name": f"Assemble {len(clips)} clips",
+                "status": "pending",
+                "progress": 0.0,
+                "message": "",
+                "output_path": None,
+                "error": None,
+                "job_type": JobType.EDIT.value,
+                "settings": assemble_settings.copy(),
+                "started_at": None,
+                "finished_at": None,
+            }
+            self._add_job_row(job_id, first_clip)
+            target_count = 1
+            target_label = "assemble job"
+
+        self._refresh_jobs_summary()
+        self.job_queue.start()
+        self.statusbar.showMessage(f"Editing {target_count} {target_label}...")
 
     def _emit_job_started(self, job):
         """Emit job-start signal (called from worker thread)."""
@@ -1549,7 +1709,7 @@ class MainWindow(QMainWindow):
         """Handle queue completion (main thread)."""
         self.progress_bar.setValue(100)
         self.convert_btn.setEnabled(True)
-        self.convert_btn.setText("Convert")
+        self.convert_btn.setText(self._convert_button_label())
         self.stop_btn.setEnabled(False)
         self._set_profile_locked(False)
         
@@ -2307,12 +2467,9 @@ class MainWindow(QMainWindow):
         """Open diagnostics panel dialog."""
         diagnostics_text = self._collect_diagnostics_text()
 
-        dialog = QDialog(self)
-        dialog.setWindowTitle("Diagnostics")
+        dialog = FramelessDialog(self, title="Diagnostics")
         dialog.resize(900, 620)
-
-        layout = QVBoxLayout(dialog)
-        layout.setContentsMargins(14, 14, 14, 14)
+        layout = dialog.content_layout
         layout.setSpacing(10)
 
         text = QPlainTextEdit()
@@ -2425,10 +2582,13 @@ class MainWindow(QMainWindow):
     def closeEvent(self, event):
         if hasattr(self, "video_panel") and hasattr(self.video_panel, "sequence_clip_preview"):
             self.video_panel.sequence_clip_preview.stop_timeline_media()
+        if hasattr(self, "edit_panel"):
+            self.edit_panel.stop_timeline_media()
+            self.edit_panel.assemble_editor.stop_playback()
         super().closeEvent(event)
 
 
-class SettingsDialog(QDialog):
+class SettingsDialog(FramelessDialog):
     """Application settings dialog."""
     TOOLS_ROOT = Path.home() / ".config" / "multi-converter" / "tools"
     FFMPEG_INSTALL_DIR = TOOLS_ROOT / "ffmpeg-auto"
@@ -2442,8 +2602,7 @@ class SettingsDialog(QDialog):
         diagnostics_settings: dict | None = None,
         parent=None,
     ):
-        super().__init__(parent)
-        self.setWindowTitle("Settings")
+        super().__init__(parent, title="Settings")
         self.setMinimumSize(900, 740)
         self._color_settings = color_settings.copy()
         self._tool_paths = tool_paths.copy()
@@ -2456,19 +2615,7 @@ class SettingsDialog(QDialog):
         self.update_tool_statuses()
 
     def _build_ui(self):
-        self.setStyleSheet("""
-            QDialog {
-                background: #141414;
-                color: #d6d6d6;
-            }
-            QFrame {
-                background: transparent;
-                border: none;
-            }
-            QLabel {
-                color: #cfd3db;
-                font-size: 12px;
-            }
+        extra = """
             QLabel#settingsHeader {
                 color: #f3f4f6;
                 font-size: 19px;
@@ -2498,73 +2645,15 @@ class SettingsDialog(QDialog):
                 font-size: 12px;
                 font-weight: 500;
             }
-            QLineEdit {
-                background: #242424;
-                border: 1px solid #343434;
-                border-radius: 8px;
-                padding: 9px 12px;
-                color: #e5e7eb;
-                min-height: 22px;
-            }
-            QLineEdit:focus {
-                border-color: #4a9eff;
-            }
-            QComboBox {
-                background: #242424;
-                border: 1px solid #343434;
-                border-radius: 8px;
-                padding: 8px 12px;
-                color: #e5e7eb;
-                min-height: 22px;
-            }
-            QComboBox:focus {
-                border-color: #4a9eff;
-            }
-            QComboBox QAbstractItemView {
-                background: #242424;
-                border: 1px solid #343434;
-                selection-background-color: #343f51;
-                color: #e5e7eb;
-            }
-            QPushButton {
-                background: #2a2a2a;
-                border: none;
-                border-radius: 8px;
-                color: #d1d5db;
-                padding: 9px 14px;
-                min-height: 22px;
-            }
-            QPushButton:hover {
-                background: #343434;
-                color: #fff;
-            }
-            QDialogButtonBox QPushButton {
-                min-width: 96px;
-            }
-            QScrollArea {
-                border: none;
+            QFrame {
                 background: transparent;
+                border: none;
             }
-            QScrollBar:vertical {
-                background: transparent;
-                width: 8px;
-                margin: 0;
-            }
-            QScrollBar::handle:vertical {
-                background: #3f3f3f;
-                border-radius: 4px;
-                min-height: 40px;
-            }
-            QScrollBar::handle:vertical:hover {
-                background: #525252;
-            }
-            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
-                height: 0;
-            }
-        """)
+        """
+        self._content_host.setStyleSheet(self._content_host.styleSheet() + extra)
 
-        root = QVBoxLayout(self)
-        root.setContentsMargins(18, 16, 18, 14)
+        root = self.content_layout
+        root.setContentsMargins(18, 8, 18, 14)
         root.setSpacing(10)
 
         header = QLabel("Application Settings")
@@ -2851,6 +2940,9 @@ class SettingsDialog(QDialog):
         buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel
         )
+        save_btn = buttons.button(QDialogButtonBox.StandardButton.Save)
+        if save_btn is not None:
+            save_btn.setProperty("primary", True)
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         root.addWidget(buttons)

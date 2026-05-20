@@ -4,6 +4,7 @@ Multi-Converter - Main Entry Point
 import sys
 from pathlib import Path
 from src.ui.main_window import MainWindow
+from src.ui.app_theme import application_chrome_stylesheet
 from PyQt6.QtWidgets import QApplication
 from PyQt6.QtCore import Qt
 from PyQt6.QtGui import QPalette, QColor, QIcon
@@ -75,8 +76,9 @@ def main():
     if icon_path is not None:
         app.setWindowIcon(QIcon(str(icon_path)))
     
-    # Apply dark theme
+    # Apply dark theme + unified scrollbars / message boxes
     setup_dark_theme(app)
+    app.setStyleSheet(application_chrome_stylesheet())
     
     # Create and show main window
     window = MainWindow()

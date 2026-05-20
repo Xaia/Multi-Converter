@@ -39,6 +39,7 @@ class TimelineRangeWidget(QWidget):
 
         self._filmstrip: list[tuple[float, QPixmap]] = []
         self._waveform: list[float] = []
+        self._shot_regions: list[tuple[float, float, int]] = []
 
     def set_enabled(self, enabled: bool):
         self._enabled = enabled
@@ -53,6 +54,15 @@ class TimelineRangeWidget(QWidget):
 
     def set_waveform(self, peaks: list[float] | None):
         self._waveform = list(peaks or [])
+        self.update()
+
+    def set_shot_regions(self, regions: list[tuple[float, float]] | None):
+        """Paint saved shot spans (start_sec, end_sec) under the active in/out."""
+        indexed = []
+        for index, item in enumerate(regions or []):
+            if len(item) >= 2:
+                indexed.append((float(item[0]), float(item[1]), index))
+        self._shot_regions = indexed
         self.update()
 
     def set_duration(self, duration: float):
@@ -215,6 +225,23 @@ class TimelineRangeWidget(QWidget):
         xs = self._time_to_x(self._start, track)
         xe = self._time_to_x(self._end, track)
         xp = self._time_to_x(self._playhead, track)
+
+        shot_palette = [
+            QColor(245, 158, 11, 55),
+            QColor(139, 92, 246, 55),
+            QColor(236, 72, 153, 55),
+            QColor(34, 211, 238, 55),
+            QColor(132, 204, 22, 55),
+        ]
+        for start_t, end_t, shot_index in self._shot_regions:
+            for rect in (fs_rect, wf_rect, track):
+                x0 = self._time_to_x(start_t, rect)
+                x1 = self._time_to_x(end_t, rect)
+                region = QRectF(x0, rect.top(), max(2.0, x1 - x0), rect.height())
+                color = shot_palette[shot_index % len(shot_palette)]
+                painter.setBrush(color)
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.drawRect(region)
 
         # Highlight in/out on filmstrip + waveform
         for rect in (fs_rect, wf_rect):
