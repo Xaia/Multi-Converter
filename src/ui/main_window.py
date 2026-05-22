@@ -1991,6 +1991,12 @@ class MainWindow(QMainWindow):
             panel.preset_combo.setCurrentText(settings["preset"])
         if "resolution" in settings:
             panel.resolution_combo.setCurrentText(settings["resolution"])
+        if "custom_width" in settings and hasattr(panel, "video_custom_width_spin"):
+            panel.video_custom_width_spin.setValue(int(settings["custom_width"]))
+        if "custom_height" in settings and hasattr(panel, "video_custom_height_spin"):
+            panel.video_custom_height_spin.setValue(int(settings["custom_height"]))
+        if "scaling_mode" in settings and hasattr(panel, "video_scaling_mode_combo"):
+            panel.video_scaling_mode_combo.setCurrentText(str(settings["scaling_mode"]))
         if "fps" in settings:
             panel.fps_combo.setCurrentText(settings["fps"])
         if "hw_accel" in settings:
@@ -2059,8 +2065,20 @@ class MainWindow(QMainWindow):
             panel.sequence_video_preset_combo.setCurrentText(settings["sequence_video_preset"])
         if "sequence_video_crf" in settings and hasattr(panel, "sequence_video_crf_slider"):
             panel.sequence_video_crf_slider.setValue(int(settings["sequence_video_crf"]))
+        if "sequence_video_resolution" in settings and hasattr(panel, "sequence_video_resolution_combo"):
+            panel.sequence_video_resolution_combo.setCurrentText(str(settings["sequence_video_resolution"]))
+        if "sequence_video_custom_width" in settings and hasattr(panel, "sequence_video_custom_width_spin"):
+            panel.sequence_video_custom_width_spin.setValue(int(settings["sequence_video_custom_width"]))
+        if "sequence_video_custom_height" in settings and hasattr(panel, "sequence_video_custom_height_spin"):
+            panel.sequence_video_custom_height_spin.setValue(int(settings["sequence_video_custom_height"]))
+        if "sequence_video_scaling_mode" in settings and hasattr(panel, "sequence_video_scaling_mode_combo"):
+            panel.sequence_video_scaling_mode_combo.setCurrentText(str(settings["sequence_video_scaling_mode"]))
+        if "sequence_video_pad_color" in settings and hasattr(panel, "sequence_video_pad_color_edit"):
+            panel.sequence_video_pad_color_edit.setText(str(settings["sequence_video_pad_color"]))
         if "image_scale_percent" in settings and hasattr(panel, "image_scale_percent_spin"):
             panel.image_scale_percent_spin.setValue(int(settings["image_scale_percent"]))
+        if "image_resample_filter" in settings and hasattr(panel, "image_resample_filter_combo"):
+            panel.image_resample_filter_combo.setCurrentText(str(settings["image_resample_filter"]))
         if "png_hdr_tagging" in settings and hasattr(panel, "png_hdr_check"):
             panel.png_hdr_check.setChecked(bool(settings["png_hdr_tagging"]))
         if "png_hdr_preset" in settings and hasattr(panel, "png_hdr_preset_combo"):

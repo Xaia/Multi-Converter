@@ -71,6 +71,20 @@ class ImageConverter:
         "720p (1280x720)": (1280, 720),
         "480p (854x480)": (854, 480),
     }
+
+    OIIO_RESAMPLE_FILTERS = {
+        "Lanczos": "lanczos3",
+        "Bicubic": "catmull-rom",
+        "Mitchell": "mitchell",
+        "Nearest": "box",
+    }
+
+    FFMPEG_SCALE_FLAGS = {
+        "Lanczos": "lanczos",
+        "Bicubic": "bicubic",
+        "Mitchell": "spline",
+        "Nearest": "neighbor",
+    }
     
     # Format mappings
     FORMATS = {
@@ -701,6 +715,65 @@ class ImageConverter:
             return None
         return self.RESOLUTIONS.get(resolution)
 
+    def _get_sequence_video_target_resolution(self, settings: dict) -> Optional[tuple[int, int]]:
+        """Resolve sequence-to-video canvas resolution settings."""
+        resolution = str(settings.get("sequence_video_resolution", "Original") or "Original").strip()
+        if resolution == "Original":
+            return None
+        if resolution == "Custom":
+            try:
+                width = int(settings.get("sequence_video_custom_width", 0) or 0)
+                height = int(settings.get("sequence_video_custom_height", 0) or 0)
+            except Exception:
+                return None
+            if width > 0 and height > 0:
+                return width, height
+            return None
+        return self.RESOLUTIONS.get(resolution)
+
+    @staticmethod
+    def _normalize_pad_color(color_value: str | None) -> str:
+        """Normalize padding color to an FFmpeg-friendly hex literal."""
+        text = (color_value or "").strip()
+        if text.startswith("#"):
+            text = text[1:]
+        if len(text) == 6 and all(ch in "0123456789abcdefABCDEF" for ch in text):
+            return f"0x{text.lower()}"
+        return "0x000000"
+
+    def _get_image_resample_filter(self, settings: dict) -> str:
+        """Resolve UI filter selection to an OIIO resize filter name."""
+        ui_name = str(settings.get("image_resample_filter", "Lanczos") or "Lanczos")
+        return self.OIIO_RESAMPLE_FILTERS.get(ui_name, "lanczos3")
+
+    def _get_ffmpeg_scale_flag(self, settings: dict) -> str:
+        """Resolve UI filter selection to an FFmpeg scale flag."""
+        ui_name = str(settings.get("image_resample_filter", "Lanczos") or "Lanczos")
+        return self.FFMPEG_SCALE_FLAGS.get(ui_name, "lanczos")
+
+    def _build_sequence_video_scale_filter(self, width: int, height: int, settings: dict) -> str:
+        """Build the scale/crop/pad filter chain for sequence-to-video output."""
+        mode = str(settings.get("sequence_video_scaling_mode", "Fit") or "Fit").strip()
+        flags = self._get_ffmpeg_scale_flag(settings)
+        if mode == "Stretch":
+            return f"scale={width}:{height}:flags={flags}"
+        if mode == "Fill/Crop":
+            return (
+                f"scale={width}:{height}:flags={flags}:force_original_aspect_ratio=increase,"
+                f"crop={width}:{height}"
+            )
+        if mode == "No Upscale":
+            pad_color = self._normalize_pad_color(settings.get("sequence_video_pad_color"))
+            return (
+                f"scale=w='min({width}\\,iw)':h='min({height}\\,ih)':flags={flags}:force_original_aspect_ratio=decrease,"
+                f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color={pad_color}"
+            )
+        pad_color = self._normalize_pad_color(settings.get("sequence_video_pad_color"))
+        return (
+            f"scale={width}:{height}:flags={flags}:force_original_aspect_ratio=decrease,"
+            f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color={pad_color}"
+        )
+
     @staticmethod
     def _get_scale_percent(settings: dict) -> int:
         """Resolve user-requested proportional image scaling percent."""
@@ -738,7 +811,7 @@ class ImageConverter:
 
         resized_spec = oiio.ImageSpec(fitted_width, fitted_height, spec.nchannels, oiio.FLOAT)
         resized_buf = oiio.ImageBuf(resized_spec)
-        ok = oiio.ImageBufAlgo.resize(resized_buf, buf)
+        ok = oiio.ImageBufAlgo.resize(resized_buf, buf, filtername=self._get_image_resample_filter(settings))
         if not ok or resized_buf.has_error:
             return buf, resized_buf.geterror() or "Failed to resize image"
         return resized_buf, None
@@ -922,18 +995,18 @@ class ImageConverter:
                 cmd.extend(["-tag:v", "hvc1"])
 
             scale_percent = self._get_scale_percent(settings)
-            target_resolution = self._get_target_resolution(settings)
+            target_resolution = self._get_sequence_video_target_resolution(settings)
             if scale_percent != 100:
                 factor = scale_percent / 100.0
                 cmd.extend([
                     "-vf",
-                    f"scale=trunc(iw*{factor:.4f}/2)*2:trunc(ih*{factor:.4f}/2)*2",
+                    f"scale=trunc(iw*{factor:.4f}/2)*2:trunc(ih*{factor:.4f}/2)*2:flags={self._get_ffmpeg_scale_flag(settings)}",
                 ])
             elif target_resolution:
                 width, height = target_resolution
                 cmd.extend([
                     "-vf",
-                    f"scale={width}:{height}:force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2",
+                    self._build_sequence_video_scale_filter(width, height, settings),
                 ])
 
             metadata_policy = settings.get("metadata_policy", "Preserve")

@@ -5,6 +5,7 @@ import subprocess
 import os
 import json
 import time
+import tempfile
 from pathlib import Path
 from typing import Optional, Callable
 from dataclasses import dataclass
@@ -98,6 +99,52 @@ class VideoConverter:
     def __init__(self):
         self.ffmpeg_path = "ffmpeg"
         self.ffprobe_path = "ffprobe"
+
+    def _get_target_resolution(self, settings: dict) -> Optional[tuple[int, int]]:
+        """Resolve named or custom output resolution settings."""
+        resolution = str(settings.get("resolution", "Original") or "Original").strip()
+        if resolution == "Original":
+            return None
+        if resolution == "Custom":
+            try:
+                width = int(settings.get("custom_width", 0) or 0)
+                height = int(settings.get("custom_height", 0) or 0)
+            except Exception:
+                return None
+            if width > 0 and height > 0:
+                return width, height
+            return None
+        return self.RESOLUTIONS.get(resolution)
+
+    @staticmethod
+    def _normalize_pad_color(color_value: str | None) -> str:
+        """Normalize padding color into an FFmpeg-friendly hex literal."""
+        text = (color_value or "").strip()
+        if text.startswith("#"):
+            text = text[1:]
+        if len(text) == 6 and all(ch in "0123456789abcdefABCDEF" for ch in text):
+            return f"0x{text.lower()}"
+        return "0x000000"
+
+    def _build_scale_filter(self, width: int, height: int, mode: str, pad_color: str = "0x000000") -> str:
+        """Build the FFmpeg scale/pad/crop filter chain for video outputs."""
+        scaling_mode = (mode or "Fit").strip()
+        if scaling_mode == "Stretch":
+            return f"scale={width}:{height}"
+        if scaling_mode == "Fill/Crop":
+            return (
+                f"scale={width}:{height}:force_original_aspect_ratio=increase,"
+                f"crop={width}:{height}"
+            )
+        if scaling_mode == "No Upscale":
+            return (
+                f"scale=w='min({width}\\,iw)':h='min({height}\\,ih)':force_original_aspect_ratio=decrease,"
+                f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color={pad_color}"
+            )
+        return (
+            f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
+            f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color={pad_color}"
+        )
     
     def get_media_info(self, input_path: str) -> dict:
         """Get media information using ffprobe."""
@@ -290,6 +337,8 @@ class VideoConverter:
         crf = settings.get("crf", 23)
         bitrate = settings.get("bitrate", 5000)
         preset = settings.get("preset", "medium")
+        pass_number = int(settings.get("_two_pass_number", 0) or 0)
+        passlogfile = settings.get("_two_pass_logfile", "")
         
         if is_nvenc:
             # NVENC specific settings
@@ -349,6 +398,15 @@ class VideoConverter:
                 cmd.extend(["-crf", str(crf)])
         else:
             cmd.extend(["-b:v", f"{bitrate}k"])
+
+        if "Two-Pass" in quality_mode:
+            if is_hw_encoder:
+                raise ValueError("Two-Pass encoding is not supported with hardware encoders.")
+            if pass_number not in {1, 2}:
+                raise ValueError("Two-Pass encoding requires an explicit pass number.")
+            cmd.extend(["-pass", str(pass_number)])
+            if passlogfile:
+                cmd.extend(["-passlogfile", passlogfile])
         
         # Software encoder presets
         if not is_hw_encoder:
@@ -364,14 +422,15 @@ class VideoConverter:
                 cmd.extend(["-row-mt", "1", "-threads", "0"])
         
         # Resolution
-        resolution = settings.get("resolution", "Original")
-        if resolution != "Original" and resolution in self.RESOLUTIONS:
-            width, height = self.RESOLUTIONS[resolution]
-            # For VAAPI, need to use scale_vaapi filter
+        target_resolution = self._get_target_resolution(settings)
+        if target_resolution:
+            width, height = target_resolution
+            scaling_mode = settings.get("scaling_mode", "Fit")
             if is_vaapi:
                 cmd.extend(["-vf", f"scale_vaapi={width}:{height}"])
             else:
-                cmd.extend(["-vf", f"scale={width}:{height}:force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2"])
+                pad_color = self._normalize_pad_color(settings.get("pad_color"))
+                cmd.extend(["-vf", self._build_scale_filter(width, height, scaling_mode, pad_color)])
         
         # Frame rate
         fps = settings.get("fps", "Original")
@@ -382,7 +441,9 @@ class VideoConverter:
         audio_codec_name = settings.get("audio_codec", "AAC")
         audio_codec = self.AUDIO_CODECS.get(audio_codec_name)
         
-        if audio_codec is None:
+        if pass_number == 1 and "Two-Pass" in quality_mode:
+            cmd.extend(["-an"])
+        elif audio_codec is None:
             cmd.extend(["-an"])  # No audio
         else:
             cmd.extend(["-c:a", audio_codec])
@@ -415,11 +476,14 @@ class VideoConverter:
         
         # Container-specific options
         container = settings.get("container", "MP4").lower()
-        if container == "mp4":
+        if pass_number != 1 and container == "mp4":
             cmd.extend(["-movflags", "+faststart"])
         
         # Output
-        cmd.append(output_path)
+        if pass_number == 1 and "Two-Pass" in quality_mode:
+            cmd.extend(["-f", "null", os.devnull])
+        else:
+            cmd.append(output_path)
         
         return cmd
 
@@ -461,13 +525,11 @@ class VideoConverter:
 
         filters = []
 
-        resolution = settings.get("resolution", "Original")
-        if resolution != "Original" and resolution in self.RESOLUTIONS:
-            width, height = self.RESOLUTIONS[resolution]
-            filters.append(
-                f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
-                f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2"
-            )
+        target_resolution = self._get_target_resolution(settings)
+        if target_resolution:
+            width, height = target_resolution
+            pad_color = self._normalize_pad_color(settings.get("pad_color"))
+            filters.append(self._build_scale_filter(width, height, settings.get("scaling_mode", "Fit"), pad_color))
 
         output_fps = float(clip.get("output_fps", 0.0) or 0.0)
         selected_fps = settings.get("fps", "Original")
@@ -824,6 +886,59 @@ class VideoConverter:
             cmd = self.build_ffmpeg_command(input_path, str(output_path), cmd_settings, media_info)
         except ValueError as exc:
             return {"success": False, "output_path": None, "error": str(exc)}
+
+        if "Two-Pass" in settings.get("quality_mode", "") and not is_audio_only:
+            with tempfile.TemporaryDirectory(prefix="mc_twopass_") as tmpdir:
+                passlogfile = str(Path(tmpdir) / "ffmpeg2pass")
+
+                pass1_settings = cmd_settings.copy()
+                pass1_settings["_two_pass_number"] = 1
+                pass1_settings["_two_pass_logfile"] = passlogfile
+                try:
+                    pass1_cmd = self.build_ffmpeg_command(input_path, str(output_path), pass1_settings, media_info)
+                except ValueError as exc:
+                    return {"success": False, "output_path": None, "error": str(exc)}
+
+                def pass1_progress(progress: float, message: str):
+                    if progress_callback:
+                        progress_callback(progress * 0.48, message.replace("Converting", "Pass 1/2"))
+
+                pass1_result = self._run_ffmpeg_command(
+                    pass1_cmd,
+                    duration,
+                    progress_callback=pass1_progress if progress_callback else None,
+                    start_message=f"Analyzing video (Pass 1/2): {input_file.name}",
+                    cancel_callback=cancel_callback,
+                )
+                if not pass1_result.get("success"):
+                    pass1_result["output_path"] = None
+                    return pass1_result
+
+                pass2_settings = cmd_settings.copy()
+                pass2_settings["_two_pass_number"] = 2
+                pass2_settings["_two_pass_logfile"] = passlogfile
+                try:
+                    pass2_cmd = self.build_ffmpeg_command(input_path, str(output_path), pass2_settings, media_info)
+                except ValueError as exc:
+                    return {"success": False, "output_path": None, "error": str(exc)}
+
+                def pass2_progress(progress: float, message: str):
+                    if progress_callback:
+                        progress_callback(48.0 + progress * 0.52, message.replace("Converting", "Pass 2/2"))
+
+                result = self._run_ffmpeg_command(
+                    pass2_cmd,
+                    duration,
+                    progress_callback=pass2_progress if progress_callback else None,
+                    start_message=f"Encoding video (Pass 2/2): {input_file.name}",
+                    cancel_callback=cancel_callback,
+                )
+
+                if result.get("success"):
+                    result["output_path"] = str(output_path)
+                else:
+                    result["output_path"] = None
+                return result
 
         result = self._run_ffmpeg_command(
             cmd,
