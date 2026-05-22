@@ -8,9 +8,8 @@ from pathlib import Path
 
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, 
-    QComboBox, QSpinBox, QDoubleSpinBox, QCheckBox, QGroupBox,
-    QFormLayout, QLineEdit, QPushButton, QFileDialog,
-    QSlider, QFrame, QScrollArea, QGridLayout, QSizePolicy
+    QComboBox, QSpinBox, QDoubleSpinBox, QCheckBox, QLineEdit, QPushButton, QFileDialog,
+    QSlider, QFrame, QScrollArea, QSizePolicy
 )
 from PyQt6.QtCore import Qt, QTimer, pyqtSignal, QSize
 from PyQt6.QtGui import QPixmap
@@ -970,6 +969,21 @@ class ConversionPanel(QWidget):
 
         self.sequence_video_card.setVisible(False)
         layout.addWidget(self.sequence_video_card)
+
+        self.image_resolution_card = SectionCard("Scaling", "#f59e0b")
+
+        self.image_scale_percent_spin = QSpinBox()
+        self.image_scale_percent_spin.setStyleSheet(self.SPINBOX_STYLE)
+        self.image_scale_percent_spin.setRange(1, 800)
+        self.image_scale_percent_spin.setValue(100)
+        self.image_scale_percent_spin.setSuffix(" %")
+        self.image_resolution_card.add_row("Scale", self.image_scale_percent_spin)
+
+        scale_hint = QLabel("Resizes proportionally and keeps the original aspect ratio.")
+        scale_hint.setStyleSheet("color: #777; font-size: 11px;")
+        scale_hint.setWordWrap(True)
+        self.image_resolution_card.add_widget(scale_hint)
+        layout.addWidget(self.image_resolution_card)
         
         # Color management card
         color_card = SectionCard("Color Management", "#10b981")
@@ -1681,6 +1695,7 @@ class ConversionPanel(QWidget):
                 "sequence_video_codec": self.sequence_video_codec_combo.currentText() if hasattr(self, "sequence_video_codec_combo") else "H.264 (libx264)",
                 "sequence_video_preset": self.sequence_video_preset_combo.currentText() if hasattr(self, "sequence_video_preset_combo") else "medium",
                 "sequence_video_crf": self.sequence_video_crf_slider.value() if hasattr(self, "sequence_video_crf_slider") else 18,
+                "image_scale_percent": self.image_scale_percent_spin.value() if hasattr(self, "image_scale_percent_spin") else 100,
                 "png_hdr_tagging": self.png_hdr_check.isChecked() if hasattr(self, "png_hdr_check") else False,
                 "png_hdr_preset": self.png_hdr_preset_combo.currentText() if hasattr(self, "png_hdr_preset_combo") else "",
                 "png_strip_conflicts": self.png_strip_conflicts_check.isChecked() if hasattr(self, "png_strip_conflicts_check") else True,

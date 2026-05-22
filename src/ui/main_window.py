@@ -2059,6 +2059,8 @@ class MainWindow(QMainWindow):
             panel.sequence_video_preset_combo.setCurrentText(settings["sequence_video_preset"])
         if "sequence_video_crf" in settings and hasattr(panel, "sequence_video_crf_slider"):
             panel.sequence_video_crf_slider.setValue(int(settings["sequence_video_crf"]))
+        if "image_scale_percent" in settings and hasattr(panel, "image_scale_percent_spin"):
+            panel.image_scale_percent_spin.setValue(int(settings["image_scale_percent"]))
         if "png_hdr_tagging" in settings and hasattr(panel, "png_hdr_check"):
             panel.png_hdr_check.setChecked(bool(settings["png_hdr_tagging"]))
         if "png_hdr_preset" in settings and hasattr(panel, "png_hdr_preset_combo"):

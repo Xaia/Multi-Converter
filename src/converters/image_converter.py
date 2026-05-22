@@ -63,6 +63,14 @@ class ImageSettings:
 
 class ImageConverter:
     """Image conversion using OpenImageIO and OpenColorIO."""
+
+    RESOLUTIONS = {
+        "4K (3840x2160)": (3840, 2160),
+        "1440p (2560x1440)": (2560, 1440),
+        "1080p (1920x1080)": (1920, 1080),
+        "720p (1280x720)": (1280, 720),
+        "480p (854x480)": (854, 480),
+    }
     
     # Format mappings
     FORMATS = {
@@ -677,6 +685,64 @@ class ImageConverter:
             return True
         return False
 
+    def _get_target_resolution(self, settings: dict) -> Optional[tuple[int, int]]:
+        """Resolve requested image-tab output resolution."""
+        resolution = str(settings.get("image_resolution", "Original") or "Original").strip()
+        if resolution == "Original":
+            return None
+        if resolution == "Custom":
+            try:
+                width = int(settings.get("image_custom_width", 0) or 0)
+                height = int(settings.get("image_custom_height", 0) or 0)
+            except Exception:
+                return None
+            if width > 0 and height > 0:
+                return width, height
+            return None
+        return self.RESOLUTIONS.get(resolution)
+
+    @staticmethod
+    def _get_scale_percent(settings: dict) -> int:
+        """Resolve user-requested proportional image scaling percent."""
+        try:
+            value = int(settings.get("image_scale_percent", 100) or 100)
+        except Exception:
+            value = 100
+        return max(1, min(800, value))
+
+    @staticmethod
+    def _fit_within_bounds(source_width: int, source_height: int, target_width: int, target_height: int) -> tuple[int, int]:
+        """Scale proportionally to fit inside requested bounds."""
+        if source_width <= 0 or source_height <= 0 or target_width <= 0 or target_height <= 0:
+            return source_width, source_height
+        scale = min(target_width / source_width, target_height / source_height)
+        fitted_width = max(1, int(round(source_width * scale)))
+        fitted_height = max(1, int(round(source_height * scale)))
+        return fitted_width, fitted_height
+
+    def _resize_image_buf(self, buf, settings: dict) -> tuple[object, Optional[str]]:
+        """Resize an OIIO ImageBuf for image-tab output resolution settings."""
+        spec = buf.spec()
+        scale_percent = self._get_scale_percent(settings)
+        if scale_percent != 100:
+            fitted_width = max(1, int(round(spec.width * (scale_percent / 100.0))))
+            fitted_height = max(1, int(round(spec.height * (scale_percent / 100.0))))
+        else:
+            target = self._get_target_resolution(settings)
+            if not target:
+                return buf, None
+            fitted_width, fitted_height = self._fit_within_bounds(spec.width, spec.height, target[0], target[1])
+
+        if fitted_width == spec.width and fitted_height == spec.height:
+            return buf, None
+
+        resized_spec = oiio.ImageSpec(fitted_width, fitted_height, spec.nchannels, oiio.FLOAT)
+        resized_buf = oiio.ImageBuf(resized_spec)
+        ok = oiio.ImageBufAlgo.resize(resized_buf, buf)
+        if not ok or resized_buf.has_error:
+            return buf, resized_buf.geterror() or "Failed to resize image"
+        return resized_buf, None
+
     def _prepare_frame_for_video(self, frame_path: str, output_png: str, settings: dict) -> Optional[str]:
         """Read one frame with OIIO/OCIO and write an 8-bit PNG for video encoding."""
         buf = oiio.ImageBuf(frame_path)
@@ -854,6 +920,21 @@ class ImageConverter:
             ]
             if codec == "libx265":
                 cmd.extend(["-tag:v", "hvc1"])
+
+            scale_percent = self._get_scale_percent(settings)
+            target_resolution = self._get_target_resolution(settings)
+            if scale_percent != 100:
+                factor = scale_percent / 100.0
+                cmd.extend([
+                    "-vf",
+                    f"scale=trunc(iw*{factor:.4f}/2)*2:trunc(ih*{factor:.4f}/2)*2",
+                ])
+            elif target_resolution:
+                width, height = target_resolution
+                cmd.extend([
+                    "-vf",
+                    f"scale={width}:{height}:force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2",
+                ])
 
             metadata_policy = settings.get("metadata_policy", "Preserve")
             if metadata_policy == "Strip":
@@ -1044,6 +1125,17 @@ class ImageConverter:
             
             # Apply color transform
             pixels = self.apply_colorspace_transform(pixels, input_cs, output_cs)
+
+            working_spec = oiio.ImageSpec(spec.width, spec.height, spec.nchannels, oiio.FLOAT)
+            working_buf = oiio.ImageBuf(working_spec)
+            working_buf.set_pixels(oiio.ROI.All, pixels)
+
+            resized_buf, resize_error = self._resize_image_buf(working_buf, settings)
+            if resize_error:
+                return {"success": False, "output_path": None, "error": resize_error}
+
+            resized_spec = resized_buf.spec()
+            pixels = resized_buf.get_pixels(oiio.FLOAT)
             
             if progress_callback:
                 progress_callback(60, "Preparing output...")
@@ -1052,7 +1144,7 @@ class ImageConverter:
             bit_depth = settings.get("bit_depth", "16-bit Half Float")
             out_type = self.BIT_DEPTHS.get(bit_depth, oiio.HALF)
             
-            out_spec = oiio.ImageSpec(spec.width, spec.height, spec.nchannels, out_type)
+            out_spec = oiio.ImageSpec(resized_spec.width, resized_spec.height, resized_spec.nchannels, out_type)
 
             if settings.get("metadata_policy", "Preserve") == "Preserve":
                 for attr in list(getattr(spec, "extra_attribs", [])):
