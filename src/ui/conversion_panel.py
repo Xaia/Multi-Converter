@@ -8,9 +8,8 @@ from pathlib import Path
 
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, 
-    QComboBox, QSpinBox, QDoubleSpinBox, QCheckBox, QGroupBox,
-    QFormLayout, QLineEdit, QPushButton, QFileDialog,
-    QSlider, QFrame, QScrollArea, QGridLayout, QSizePolicy
+    QComboBox, QSpinBox, QDoubleSpinBox, QCheckBox, QLineEdit, QPushButton, QFileDialog,
+    QSlider, QFrame, QScrollArea, QSizePolicy
 )
 from PyQt6.QtCore import Qt, QTimer, pyqtSignal, QSize
 from PyQt6.QtGui import QPixmap
@@ -394,6 +393,9 @@ class SequenceClipPreview(QWidget):
 
 class ConversionPanel(QWidget):
     """Panel for conversion settings (video or image)."""
+
+    SCALING_MODES = ["Fit", "Fill/Crop", "Stretch", "No Upscale"]
+    RESAMPLE_FILTERS = ["Lanczos", "Bicubic", "Mitchell", "Nearest"]
     
     # Compatibility rules: container -> (supported video codecs, supported audio codecs)
     CONTAINER_COMPAT = {
@@ -677,7 +679,40 @@ class ConversionPanel(QWidget):
         self.resolution_combo = QComboBox()
         self.resolution_combo.setStyleSheet(self.COMBO_STYLE)
         self.resolution_combo.addItems(["Original", "4K (3840x2160)", "1440p (2560x1440)", "1080p (1920x1080)", "720p (1280x720)", "480p (854x480)", "Custom"])
+        self.resolution_combo.currentTextChanged.connect(self.update_video_resolution_options)
         self.resolution_card.add_row("Resolution", self.resolution_combo)
+
+        custom_video_resolution_widget = QWidget()
+        custom_video_resolution_widget.setStyleSheet("background: transparent;")
+        custom_video_resolution_layout = QHBoxLayout(custom_video_resolution_widget)
+        custom_video_resolution_layout.setContentsMargins(0, 0, 0, 0)
+        custom_video_resolution_layout.setSpacing(8)
+
+        self.video_custom_width_spin = QSpinBox()
+        self.video_custom_width_spin.setStyleSheet(self.SPINBOX_STYLE)
+        self.video_custom_width_spin.setRange(2, 16384)
+        self.video_custom_width_spin.setValue(1920)
+        self.video_custom_width_spin.setSuffix(" px")
+        custom_video_resolution_layout.addWidget(self.video_custom_width_spin)
+
+        video_times_label = QLabel("x")
+        video_times_label.setStyleSheet("color: #777; font-size: 12px;")
+        video_times_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        custom_video_resolution_layout.addWidget(video_times_label)
+
+        self.video_custom_height_spin = QSpinBox()
+        self.video_custom_height_spin.setStyleSheet(self.SPINBOX_STYLE)
+        self.video_custom_height_spin.setRange(2, 16384)
+        self.video_custom_height_spin.setValue(1080)
+        self.video_custom_height_spin.setSuffix(" px")
+        custom_video_resolution_layout.addWidget(self.video_custom_height_spin)
+
+        self.video_custom_resolution_row = self.resolution_card.add_row("Custom Size", custom_video_resolution_widget)
+
+        self.video_scaling_mode_combo = QComboBox()
+        self.video_scaling_mode_combo.setStyleSheet(self.COMBO_STYLE)
+        self.video_scaling_mode_combo.addItems(self.SCALING_MODES)
+        self.resolution_card.add_row("Scaling Mode", self.video_scaling_mode_combo)
         
         self.fps_combo = QComboBox()
         self.fps_combo.setStyleSheet(self.COMBO_STYLE)
@@ -890,6 +925,7 @@ class ConversionPanel(QWidget):
         output_card.add_row("Suffix", self.suffix_edit)
         
         layout.addWidget(output_card)
+        self.update_video_resolution_options(self.resolution_combo.currentText())
         self.update_sequence_range_mode(self.sequence_range_mode_combo.currentText())
         self.update_sequence_format_options(self.sequence_format_combo.currentText())
         self.update_video_mode_options(self.video_output_mode_combo.currentText())
@@ -968,8 +1004,81 @@ class ConversionPanel(QWidget):
         seq_crf_layout.addWidget(self.sequence_video_crf_label)
         self.sequence_video_card.add_row("CRF", seq_crf_widget)
 
+        self.sequence_video_resolution_combo = QComboBox()
+        self.sequence_video_resolution_combo.setStyleSheet(self.COMBO_STYLE)
+        self.sequence_video_resolution_combo.addItems([
+            "Original",
+            "4K (3840x2160)",
+            "1440p (2560x1440)",
+            "1080p (1920x1080)",
+            "720p (1280x720)",
+            "480p (854x480)",
+            "Custom",
+        ])
+        self.sequence_video_resolution_combo.currentTextChanged.connect(self.update_sequence_video_resolution_options)
+        self.sequence_video_card.add_row("Canvas Size", self.sequence_video_resolution_combo)
+
+        custom_sequence_video_resolution_widget = QWidget()
+        custom_sequence_video_resolution_widget.setStyleSheet("background: transparent;")
+        custom_sequence_video_resolution_layout = QHBoxLayout(custom_sequence_video_resolution_widget)
+        custom_sequence_video_resolution_layout.setContentsMargins(0, 0, 0, 0)
+        custom_sequence_video_resolution_layout.setSpacing(8)
+
+        self.sequence_video_custom_width_spin = QSpinBox()
+        self.sequence_video_custom_width_spin.setStyleSheet(self.SPINBOX_STYLE)
+        self.sequence_video_custom_width_spin.setRange(2, 16384)
+        self.sequence_video_custom_width_spin.setValue(1920)
+        self.sequence_video_custom_width_spin.setSuffix(" px")
+        custom_sequence_video_resolution_layout.addWidget(self.sequence_video_custom_width_spin)
+
+        sequence_video_times_label = QLabel("x")
+        sequence_video_times_label.setStyleSheet("color: #777; font-size: 12px;")
+        sequence_video_times_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        custom_sequence_video_resolution_layout.addWidget(sequence_video_times_label)
+
+        self.sequence_video_custom_height_spin = QSpinBox()
+        self.sequence_video_custom_height_spin.setStyleSheet(self.SPINBOX_STYLE)
+        self.sequence_video_custom_height_spin.setRange(2, 16384)
+        self.sequence_video_custom_height_spin.setValue(1080)
+        self.sequence_video_custom_height_spin.setSuffix(" px")
+        custom_sequence_video_resolution_layout.addWidget(self.sequence_video_custom_height_spin)
+
+        self.sequence_video_custom_resolution_row = self.sequence_video_card.add_row("Custom Size", custom_sequence_video_resolution_widget)
+
+        self.sequence_video_scaling_mode_combo = QComboBox()
+        self.sequence_video_scaling_mode_combo.setStyleSheet(self.COMBO_STYLE)
+        self.sequence_video_scaling_mode_combo.addItems(self.SCALING_MODES)
+        self.sequence_video_card.add_row("Scaling Mode", self.sequence_video_scaling_mode_combo)
+
+        self.sequence_video_pad_color_edit = QLineEdit()
+        self.sequence_video_pad_color_edit.setStyleSheet(self.INPUT_STYLE)
+        self.sequence_video_pad_color_edit.setPlaceholderText("#000000")
+        self.sequence_video_pad_color_edit.setText("#000000")
+        self.sequence_video_card.add_row("Padding Color", self.sequence_video_pad_color_edit)
+
         self.sequence_video_card.setVisible(False)
         layout.addWidget(self.sequence_video_card)
+
+        self.image_resolution_card = SectionCard("Scaling", "#f59e0b")
+
+        self.image_scale_percent_spin = QSpinBox()
+        self.image_scale_percent_spin.setStyleSheet(self.SPINBOX_STYLE)
+        self.image_scale_percent_spin.setRange(1, 800)
+        self.image_scale_percent_spin.setValue(100)
+        self.image_scale_percent_spin.setSuffix(" %")
+        self.image_resolution_card.add_row("Scale", self.image_scale_percent_spin)
+
+        self.image_resample_filter_combo = QComboBox()
+        self.image_resample_filter_combo.setStyleSheet(self.COMBO_STYLE)
+        self.image_resample_filter_combo.addItems(self.RESAMPLE_FILTERS)
+        self.image_resample_filter_combo.setCurrentText("Lanczos")
+        self.image_resolution_card.add_row("Resample", self.image_resample_filter_combo)
+
+        scale_hint = QLabel("Resizes proportionally and keeps the original aspect ratio.")
+        scale_hint.setStyleSheet("color: #777; font-size: 11px;")
+        scale_hint.setWordWrap(True)
+        self.image_resolution_card.add_widget(scale_hint)
+        layout.addWidget(self.image_resolution_card)
         
         # Color management card
         color_card = SectionCard("Color Management", "#10b981")
@@ -1282,6 +1391,7 @@ class ConversionPanel(QWidget):
         output_card.add_row("Suffix", self.image_suffix_edit)
         
         layout.addWidget(output_card)
+        self.update_sequence_video_resolution_options(self.sequence_video_resolution_combo.currentText())
         self.update_image_output_mode(self.image_output_mode_combo.currentText())
     
     def update_quality_widgets(self, index: int):
@@ -1483,6 +1593,16 @@ class ConversionPanel(QWidget):
         self.png_hdr_preset_combo.setEnabled(enabled)
         self.png_strip_conflicts_check.setEnabled(enabled)
 
+    def update_video_resolution_options(self, resolution_text: str):
+        """Show/hide custom size controls for video output."""
+        if hasattr(self, "video_custom_resolution_row"):
+            self.video_custom_resolution_row.setVisible((resolution_text or "").strip() == "Custom")
+
+    def update_sequence_video_resolution_options(self, resolution_text: str):
+        """Show/hide custom size controls for sequence-video canvas output."""
+        if hasattr(self, "sequence_video_custom_resolution_row"):
+            self.sequence_video_custom_resolution_row.setVisible((resolution_text or "").strip() == "Custom")
+
     def update_image_output_mode(self, mode_text: str):
         """Toggle between image-file conversion and sequence-to-video conversion."""
         is_video_mode = mode_text == "Video (Sequence -> MP4)"
@@ -1646,6 +1766,9 @@ class ConversionPanel(QWidget):
                 "bitrate": self.bitrate_spin.value(),
                 "preset": self.preset_combo.currentText(),
                 "resolution": self.resolution_combo.currentText(),
+                "custom_width": self.video_custom_width_spin.value(),
+                "custom_height": self.video_custom_height_spin.value(),
+                "scaling_mode": self.video_scaling_mode_combo.currentText(),
                 "fps": self.fps_combo.currentText(),
                 "hw_accel": self.hw_accel_combo.currentText(),
                 "sequence_format": self.sequence_format_combo.currentText(),
@@ -1681,6 +1804,13 @@ class ConversionPanel(QWidget):
                 "sequence_video_codec": self.sequence_video_codec_combo.currentText() if hasattr(self, "sequence_video_codec_combo") else "H.264 (libx264)",
                 "sequence_video_preset": self.sequence_video_preset_combo.currentText() if hasattr(self, "sequence_video_preset_combo") else "medium",
                 "sequence_video_crf": self.sequence_video_crf_slider.value() if hasattr(self, "sequence_video_crf_slider") else 18,
+                "sequence_video_resolution": self.sequence_video_resolution_combo.currentText() if hasattr(self, "sequence_video_resolution_combo") else "Original",
+                "sequence_video_custom_width": self.sequence_video_custom_width_spin.value() if hasattr(self, "sequence_video_custom_width_spin") else 1920,
+                "sequence_video_custom_height": self.sequence_video_custom_height_spin.value() if hasattr(self, "sequence_video_custom_height_spin") else 1080,
+                "sequence_video_scaling_mode": self.sequence_video_scaling_mode_combo.currentText() if hasattr(self, "sequence_video_scaling_mode_combo") else "Fit",
+                "sequence_video_pad_color": self.sequence_video_pad_color_edit.text().strip() if hasattr(self, "sequence_video_pad_color_edit") else "#000000",
+                "image_scale_percent": self.image_scale_percent_spin.value() if hasattr(self, "image_scale_percent_spin") else 100,
+                "image_resample_filter": self.image_resample_filter_combo.currentText() if hasattr(self, "image_resample_filter_combo") else "Lanczos",
                 "png_hdr_tagging": self.png_hdr_check.isChecked() if hasattr(self, "png_hdr_check") else False,
                 "png_hdr_preset": self.png_hdr_preset_combo.currentText() if hasattr(self, "png_hdr_preset_combo") else "",
                 "png_strip_conflicts": self.png_strip_conflicts_check.isChecked() if hasattr(self, "png_strip_conflicts_check") else True,

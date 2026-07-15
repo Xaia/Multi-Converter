@@ -63,6 +63,28 @@ class ImageSettings:
 
 class ImageConverter:
     """Image conversion using OpenImageIO and OpenColorIO."""
+
+    RESOLUTIONS = {
+        "4K (3840x2160)": (3840, 2160),
+        "1440p (2560x1440)": (2560, 1440),
+        "1080p (1920x1080)": (1920, 1080),
+        "720p (1280x720)": (1280, 720),
+        "480p (854x480)": (854, 480),
+    }
+
+    OIIO_RESAMPLE_FILTERS = {
+        "Lanczos": "lanczos3",
+        "Bicubic": "catmull-rom",
+        "Mitchell": "mitchell",
+        "Nearest": "box",
+    }
+
+    FFMPEG_SCALE_FLAGS = {
+        "Lanczos": "lanczos",
+        "Bicubic": "bicubic",
+        "Mitchell": "spline",
+        "Nearest": "neighbor",
+    }
     
     # Format mappings
     FORMATS = {
@@ -677,6 +699,123 @@ class ImageConverter:
             return True
         return False
 
+    def _get_target_resolution(self, settings: dict) -> Optional[tuple[int, int]]:
+        """Resolve requested image-tab output resolution."""
+        resolution = str(settings.get("image_resolution", "Original") or "Original").strip()
+        if resolution == "Original":
+            return None
+        if resolution == "Custom":
+            try:
+                width = int(settings.get("image_custom_width", 0) or 0)
+                height = int(settings.get("image_custom_height", 0) or 0)
+            except Exception:
+                return None
+            if width > 0 and height > 0:
+                return width, height
+            return None
+        return self.RESOLUTIONS.get(resolution)
+
+    def _get_sequence_video_target_resolution(self, settings: dict) -> Optional[tuple[int, int]]:
+        """Resolve sequence-to-video canvas resolution settings."""
+        resolution = str(settings.get("sequence_video_resolution", "Original") or "Original").strip()
+        if resolution == "Original":
+            return None
+        if resolution == "Custom":
+            try:
+                width = int(settings.get("sequence_video_custom_width", 0) or 0)
+                height = int(settings.get("sequence_video_custom_height", 0) or 0)
+            except Exception:
+                return None
+            if width > 0 and height > 0:
+                return width, height
+            return None
+        return self.RESOLUTIONS.get(resolution)
+
+    @staticmethod
+    def _normalize_pad_color(color_value: str | None) -> str:
+        """Normalize padding color to an FFmpeg-friendly hex literal."""
+        text = (color_value or "").strip()
+        if text.startswith("#"):
+            text = text[1:]
+        if len(text) == 6 and all(ch in "0123456789abcdefABCDEF" for ch in text):
+            return f"0x{text.lower()}"
+        return "0x000000"
+
+    def _get_image_resample_filter(self, settings: dict) -> str:
+        """Resolve UI filter selection to an OIIO resize filter name."""
+        ui_name = str(settings.get("image_resample_filter", "Lanczos") or "Lanczos")
+        return self.OIIO_RESAMPLE_FILTERS.get(ui_name, "lanczos3")
+
+    def _get_ffmpeg_scale_flag(self, settings: dict) -> str:
+        """Resolve UI filter selection to an FFmpeg scale flag."""
+        ui_name = str(settings.get("image_resample_filter", "Lanczos") or "Lanczos")
+        return self.FFMPEG_SCALE_FLAGS.get(ui_name, "lanczos")
+
+    def _build_sequence_video_scale_filter(self, width: int, height: int, settings: dict) -> str:
+        """Build the scale/crop/pad filter chain for sequence-to-video output."""
+        mode = str(settings.get("sequence_video_scaling_mode", "Fit") or "Fit").strip()
+        flags = self._get_ffmpeg_scale_flag(settings)
+        if mode == "Stretch":
+            return f"scale={width}:{height}:flags={flags}"
+        if mode == "Fill/Crop":
+            return (
+                f"scale={width}:{height}:flags={flags}:force_original_aspect_ratio=increase,"
+                f"crop={width}:{height}"
+            )
+        if mode == "No Upscale":
+            pad_color = self._normalize_pad_color(settings.get("sequence_video_pad_color"))
+            return (
+                f"scale=w='min({width}\\,iw)':h='min({height}\\,ih)':flags={flags}:force_original_aspect_ratio=decrease,"
+                f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color={pad_color}"
+            )
+        pad_color = self._normalize_pad_color(settings.get("sequence_video_pad_color"))
+        return (
+            f"scale={width}:{height}:flags={flags}:force_original_aspect_ratio=decrease,"
+            f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color={pad_color}"
+        )
+
+    @staticmethod
+    def _get_scale_percent(settings: dict) -> int:
+        """Resolve user-requested proportional image scaling percent."""
+        try:
+            value = int(settings.get("image_scale_percent", 100) or 100)
+        except Exception:
+            value = 100
+        return max(1, min(800, value))
+
+    @staticmethod
+    def _fit_within_bounds(source_width: int, source_height: int, target_width: int, target_height: int) -> tuple[int, int]:
+        """Scale proportionally to fit inside requested bounds."""
+        if source_width <= 0 or source_height <= 0 or target_width <= 0 or target_height <= 0:
+            return source_width, source_height
+        scale = min(target_width / source_width, target_height / source_height)
+        fitted_width = max(1, int(round(source_width * scale)))
+        fitted_height = max(1, int(round(source_height * scale)))
+        return fitted_width, fitted_height
+
+    def _resize_image_buf(self, buf, settings: dict) -> tuple[object, Optional[str]]:
+        """Resize an OIIO ImageBuf for image-tab output resolution settings."""
+        spec = buf.spec()
+        scale_percent = self._get_scale_percent(settings)
+        if scale_percent != 100:
+            fitted_width = max(1, int(round(spec.width * (scale_percent / 100.0))))
+            fitted_height = max(1, int(round(spec.height * (scale_percent / 100.0))))
+        else:
+            target = self._get_target_resolution(settings)
+            if not target:
+                return buf, None
+            fitted_width, fitted_height = self._fit_within_bounds(spec.width, spec.height, target[0], target[1])
+
+        if fitted_width == spec.width and fitted_height == spec.height:
+            return buf, None
+
+        resized_spec = oiio.ImageSpec(fitted_width, fitted_height, spec.nchannels, oiio.FLOAT)
+        resized_buf = oiio.ImageBuf(resized_spec)
+        ok = oiio.ImageBufAlgo.resize(resized_buf, buf, filtername=self._get_image_resample_filter(settings))
+        if not ok or resized_buf.has_error:
+            return buf, resized_buf.geterror() or "Failed to resize image"
+        return resized_buf, None
+
     def _prepare_frame_for_video(self, frame_path: str, output_png: str, settings: dict) -> Optional[str]:
         """Read one frame with OIIO/OCIO and write an 8-bit PNG for video encoding."""
         buf = oiio.ImageBuf(frame_path)
@@ -854,6 +993,21 @@ class ImageConverter:
             ]
             if codec == "libx265":
                 cmd.extend(["-tag:v", "hvc1"])
+
+            scale_percent = self._get_scale_percent(settings)
+            target_resolution = self._get_sequence_video_target_resolution(settings)
+            if scale_percent != 100:
+                factor = scale_percent / 100.0
+                cmd.extend([
+                    "-vf",
+                    f"scale=trunc(iw*{factor:.4f}/2)*2:trunc(ih*{factor:.4f}/2)*2:flags={self._get_ffmpeg_scale_flag(settings)}",
+                ])
+            elif target_resolution:
+                width, height = target_resolution
+                cmd.extend([
+                    "-vf",
+                    self._build_sequence_video_scale_filter(width, height, settings),
+                ])
 
             metadata_policy = settings.get("metadata_policy", "Preserve")
             if metadata_policy == "Strip":
@@ -1044,6 +1198,17 @@ class ImageConverter:
             
             # Apply color transform
             pixels = self.apply_colorspace_transform(pixels, input_cs, output_cs)
+
+            working_spec = oiio.ImageSpec(spec.width, spec.height, spec.nchannels, oiio.FLOAT)
+            working_buf = oiio.ImageBuf(working_spec)
+            working_buf.set_pixels(oiio.ROI.All, pixels)
+
+            resized_buf, resize_error = self._resize_image_buf(working_buf, settings)
+            if resize_error:
+                return {"success": False, "output_path": None, "error": resize_error}
+
+            resized_spec = resized_buf.spec()
+            pixels = resized_buf.get_pixels(oiio.FLOAT)
             
             if progress_callback:
                 progress_callback(60, "Preparing output...")
@@ -1052,7 +1217,7 @@ class ImageConverter:
             bit_depth = settings.get("bit_depth", "16-bit Half Float")
             out_type = self.BIT_DEPTHS.get(bit_depth, oiio.HALF)
             
-            out_spec = oiio.ImageSpec(spec.width, spec.height, spec.nchannels, out_type)
+            out_spec = oiio.ImageSpec(resized_spec.width, resized_spec.height, resized_spec.nchannels, out_type)
 
             if settings.get("metadata_policy", "Preserve") == "Preserve":
                 for attr in list(getattr(spec, "extra_attribs", [])):
