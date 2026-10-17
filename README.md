@@ -227,6 +227,29 @@ pip install -r requirements.txt
 python main.py
 ```
 
+### Build a standalone app (Windows / Linux)
+
+With your virtual environment activated, run from the repository:
+
+```bash
+python build.py
+```
+
+The script installs the app dependencies and PyInstaller, bundles the OCIO config
+and icon, and creates a folder containing the executable and its dependencies:
+
+- Windows: `dist/windows/Multi-Converter/Multi-Converter.exe`
+- Linux: `dist/linux/Multi-Converter/Multi-Converter`
+
+Build on each target OS: run on Windows for the Windows app, and on Linux for the
+Linux app. On Linux, build on the oldest distribution you intend to support.
+Share the entire `Multi-Converter` output folder, including `_internal`.
+The target computer needs FFmpeg and FFprobe on PATH or configured in app Settings;
+Linux also needs the system libraries required by Qt (such as X11/XCB or Wayland).
+
+For later builds, skip dependency installation with `python build.py --skip-install`.
+Use `python build.py --dist path/to/output` to choose a different output directory.
+
 ---
 
 ## Usage
