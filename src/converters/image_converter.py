@@ -1008,6 +1008,10 @@ class ImageConverter:
                     "-vf",
                     self._build_sequence_video_scale_filter(width, height, settings),
                 ])
+            else:
+                # yuv420p requires even dimensions, including at Original size.
+                # Pad odd edges so source pixels keep their original size.
+                cmd.extend(["-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2"])
 
             metadata_policy = settings.get("metadata_policy", "Preserve")
             if metadata_policy == "Strip":

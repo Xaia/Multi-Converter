@@ -831,7 +831,7 @@ class MainWindow(QMainWindow):
                 pattern = re.compile(rf"^{re.escape(prefix)}(\d{{{padding}}}){re.escape(ext)}$", re.IGNORECASE)
                 try:
                     for filename in os.listdir(folder):
-                        if pattern.match(filename):
+                        if pattern.match(filename) and (Path(folder) / filename).is_file():
                             resolved_paths.add(str(Path(folder) / filename))
                 except Exception:
                     pass
@@ -857,7 +857,37 @@ class MainWindow(QMainWindow):
         return sequence_groups
 
     def _on_input_files_changed(self, files: list):
-        """Refresh frame-number defaults when the input selection changes."""
+        """Recognize sequences on import and refresh the input-dependent UI."""
+        previous_files = getattr(self, "_input_files_snapshot", set())
+        current_files = {str(Path(path)) for path in files}
+        added_files = current_files - previous_files
+        self._input_files_snapshot = current_files
+
+        sequences = [
+            group for group in self._group_image_sequences(files)
+            if len(group["files"]) > 1 and re.search(r"\d+$", Path(group["files"][0]).stem)
+        ]
+        summaries = []
+        for group in sequences:
+            first = re.search(r"(\d+)$", Path(group["files"][0]).stem)
+            last = re.search(r"(\d+)$", Path(group["files"][-1]).stem)
+            summaries.append(
+                f"{group['name']}: {len(group['files'])} frames ({first.group(1)}–{last.group(1)})"
+            )
+        self.drop_area.sequence_label.setText("\n".join(summaries))
+        self.drop_area.sequence_label.setVisible(bool(sequences))
+
+        # Change mode only for newly imported sequences; removing inputs or a
+        # user's later mode change must not select sequence conversion again.
+        if (
+            self.tab_widget.currentIndex() != 2
+            and files
+            and all(Path(path).suffix.lower() in self.IMAGE_EXTENSIONS for path in files)
+            and any(added_files.intersection(group["files"]) for group in sequences)
+        ):
+            self.image_panel.image_output_mode_combo.setCurrentText("Video (Sequence -> MP4)")
+            self.tab_widget.setCurrentIndex(1)
+
         self._media_probe_cache.clear()
         self._refresh_video_sequence_frame_defaults()
         if hasattr(self, "edit_panel"):

@@ -73,6 +73,15 @@ class DropArea(QWidget):
         """)
         self.drop_hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
         drop_layout.addWidget(self.drop_hint)
+
+        self.sequence_label = QLabel()
+        self.sequence_label.setWordWrap(True)
+        self.sequence_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.sequence_label.setStyleSheet(
+            "color: #4a9eff; font-size: 12px; border: none; background: transparent;"
+        )
+        self.sequence_label.setVisible(False)
+        drop_layout.addWidget(self.sequence_label)
         
         layout.addWidget(self.drop_zone)
         
