@@ -76,6 +76,10 @@ It is especially useful for workflows involving:
   - `MP4 -> EXR (ACEScg)`
 
 ### Image conversion
+- Import defaults: EXR stills select JPEG with the ACES SDR display view;
+  ordinary stills select PNG, with data maps kept raw. Video clips select the
+  Video tab and numbered sequences select MP4. Adding more files of the same
+  kind preserves your chosen settings, and the Edit tab stays selected.
 - Convert between:
   - EXR
   - JPEG
@@ -96,6 +100,9 @@ It is especially useful for workflows involving:
 
 ### Image sequence to video
 - Convert image sequences into MP4
+- SDR sRGB and Rec.709 exports use 16-bit RGB intermediate frames, explicit
+  BT.709 RGB-to-YCbCr conversion, limited video range, and matching color tags.
+  Other display encodings require a separate HDR/wide-gamut video workflow.
 - Sequence grouping support
 - Optional auto-expansion when selecting one frame from a numbered sequence
 - Gap handling policies:
@@ -106,6 +113,8 @@ It is especially useful for workflows involving:
 
 ### Color management
 - Input colorspace auto-detection
+- `acescg` in a filename takes precedence over metadata during auto-detection;
+  manual input selection and per-file overrides remain authoritative.
 - Manual input colorspace override
 - Per-file colorspace overrides
 - Output colorspace selection

@@ -302,6 +302,10 @@ class ImageConverter:
         if input_path in overrides:
             return overrides[input_path]
 
+        # Explicit filename conventions take precedence over EXR header hints.
+        if "acescg" in Path(input_path).stem.lower():
+            return "ACEScg"
+
         info = self.get_image_info(input_path)
         extra = info.get("extra_attribs", {})
 
@@ -309,9 +313,18 @@ class ImageConverter:
         if "oiio:ColorSpace" in extra:
             return extra["oiio:ColorSpace"]
 
-        # Check for common EXR attributes
+        # Chromaticities describe primaries, not an automatic AP0 assignment.
         if "chromaticities" in extra:
-            return "ACES2065-1"  # Likely ACES if chromaticities present
+            values = [float(v) for v in re.findall(r"[-+]?\d*\.?\d+(?:[eE][-+]?\d+)?", extra["chromaticities"])]
+            known_primaries = {
+                "ACEScg": (0.713, 0.293, 0.165, 0.830, 0.128, 0.044, 0.32168, 0.33767),
+                "ACES2065-1": (0.7347, 0.2653, 0.0, 1.0, 0.0001, -0.077, 0.32168, 0.33767),
+                "Linear Rec.709 (sRGB)": (0.64, 0.33, 0.30, 0.60, 0.15, 0.06, 0.3127, 0.3290),
+            }
+            if len(values) == 8:
+                for colorspace, primaries in known_primaries.items():
+                    if np.allclose(values, primaries, atol=1e-4, rtol=0):
+                        return colorspace
 
         detected = self._detector.detect(input_path, settings=settings, is_video=False)
         return detected.colorspace
@@ -319,11 +332,11 @@ class ImageConverter:
     def apply_colorspace_transform(self, pixels: np.ndarray, 
                                     input_cs: str, output_cs: str) -> np.ndarray:
         """Apply OCIO color space transform."""
-        if not OCIO_AVAILABLE or self.ocio_config is None:
-            return pixels
-        
         if input_cs == output_cs or input_cs == "Raw" or output_cs.startswith("Raw"):
             return pixels
+
+        if not OCIO_AVAILABLE or self.ocio_config is None:
+            raise RuntimeError("OpenColorIO and a valid config are required for color conversion")
         
         # Clean up color space names
         output_cs = output_cs.replace(" (No Conversion)", "")
@@ -339,7 +352,22 @@ class ImageConverter:
                 )
 
             # Create processor
-            processor = self.ocio_config.getProcessor(resolved_input, resolved_output)
+            src_space = self.ocio_config.getColorSpace(resolved_input)
+            dst_space = self.ocio_config.getColorSpace(resolved_output)
+            display = dst_space.getName()
+            if (
+                src_space.getReferenceSpaceType() == ocio.REFERENCE_SPACE_SCENE
+                and dst_space.getReferenceSpaceType() == ocio.REFERENCE_SPACE_DISPLAY
+                and display in self.ocio_config.getDisplays()
+            ):
+                # A config's colorspace-only default may be un-tone-mapped.
+                # Bake its display view, as an OCIO viewer does.
+                processor = self.ocio_config.getProcessor(
+                    resolved_input, display, self.ocio_config.getDefaultView(display),
+                    ocio.TRANSFORM_DIR_FORWARD,
+                )
+            else:
+                processor = self.ocio_config.getProcessor(resolved_input, resolved_output)
             cpu_processor = processor.getDefaultCPUProcessor()
             
             # Ensure float32 for OCIO processing
@@ -816,8 +844,26 @@ class ImageConverter:
             return buf, resized_buf.geterror() or "Failed to resize image"
         return resized_buf, None
 
+    @staticmethod
+    def _sequence_video_colorspace(settings: dict) -> str:
+        """Resolve the display encoding baked into sequence frames."""
+        output_cs = settings.get("output_colorspace", "sRGB - Display")
+        if output_cs in {"ACEScg", "ACES2065-1", "Linear Rec.709 (sRGB)", "Raw", "Raw (No Conversion)"}:
+            return "sRGB - Display"
+        return output_cs
+
+    @staticmethod
+    def _sequence_video_transfer(output_cs: str) -> str:
+        """Return playback metadata for the supported SDR RGB encodings."""
+        if output_cs in {"sRGB - Display", "sRGB - Texture"}:
+            return "iec61966-2-1"
+        if output_cs == "Rec.1886 Rec.709 - Display":
+            # Conventional Rec.709 video signalling for a BT.1886 display.
+            return "bt709"
+        raise ValueError("MP4 output supports sRGB or Rec.1886 Rec.709; select one of those output spaces")
+
     def _prepare_frame_for_video(self, frame_path: str, output_png: str, settings: dict) -> Optional[str]:
-        """Read one frame with OIIO/OCIO and write an 8-bit PNG for video encoding."""
+        """Read one frame with OIIO/OCIO and write 16-bit RGB for video encoding."""
         buf = oiio.ImageBuf(frame_path)
         if buf.has_error:
             return buf.geterror() or f"Failed to read frame: {frame_path}"
@@ -832,9 +878,7 @@ class ImageConverter:
         if input_cs == "Auto-detect":
             input_cs = self.detect_colorspace(frame_path, settings=settings)
 
-        output_cs = settings.get("output_colorspace", "sRGB - Display")
-        if output_cs in {"ACEScg", "ACES2065-1", "Linear Rec.709 (sRGB)", "Raw", "Raw (No Conversion)"}:
-            output_cs = "sRGB - Display"
+        output_cs = self._sequence_video_colorspace(settings)
 
         try:
             pixels = self.apply_colorspace_transform(pixels, input_cs, output_cs)
@@ -856,11 +900,14 @@ class ImageConverter:
 
         pixels = np.nan_to_num(pixels, nan=0.0, posinf=1.0, neginf=0.0)
         pixels = np.clip(pixels, 0.0, 1.0)
-        pixels_u8 = (pixels * 255.0 + 0.5).astype(np.uint8)
+        pixels_u16 = (pixels * 65535.0 + 0.5).astype(np.uint16)
 
-        out_spec = oiio.ImageSpec(spec.width, spec.height, 3, oiio.UINT8)
+        out_spec = oiio.ImageSpec(spec.width, spec.height, 3, oiio.UINT16)
+        # The frame is already display encoded. Never carry EXR color hints
+        # or PNG's default linear gamma into the RGB -> YCbCr conversion.
+        out_spec.attribute("oiio:ColorSpace", "sRGB" if output_cs.startswith("sRGB") else "Rec709")
         out_buf = oiio.ImageBuf(out_spec)
-        out_buf.set_pixels(oiio.ROI.All, pixels_u8)
+        out_buf.set_pixels(oiio.ROI.All, pixels_u16)
         write_ok = out_buf.write(output_png)
         if not write_ok or out_buf.has_error:
             return out_buf.geterror() or f"Failed to write prepared frame: {output_png}"
@@ -883,6 +930,12 @@ class ImageConverter:
 
         if cancel_callback and cancel_callback():
             return {"success": False, "output_path": None, "cancelled": True, "error": "Cancelled by user"}
+
+        try:
+            output_cs = self._sequence_video_colorspace(settings)
+            transfer = self._sequence_video_transfer(output_cs)
+        except ValueError as e:
+            return {"success": False, "output_path": None, "error": str(e)}
 
         gap_policy = settings.get("sequence_gap_policy", "Continue")
         sequence_files, missing_frames = self._expand_sequence_for_gaps(sequence_files, gap_policy)
@@ -996,22 +1049,35 @@ class ImageConverter:
 
             scale_percent = self._get_scale_percent(settings)
             target_resolution = self._get_sequence_video_target_resolution(settings)
+            # Keep resize/pad operations in RGB. Otherwise FFmpeg may insert
+            # an implicit BT.601 RGB -> YCbCr conversion before this chain.
+            filters = ["format=gbrp16le"]
             if scale_percent != 100:
                 factor = scale_percent / 100.0
-                cmd.extend([
-                    "-vf",
-                    f"scale=trunc(iw*{factor:.4f}/2)*2:trunc(ih*{factor:.4f}/2)*2:flags={self._get_ffmpeg_scale_flag(settings)}",
-                ])
+                filters.append(
+                    f"scale=trunc(iw*{factor:.4f}/2)*2:trunc(ih*{factor:.4f}/2)*2:flags={self._get_ffmpeg_scale_flag(settings)}"
+                )
             elif target_resolution:
                 width, height = target_resolution
-                cmd.extend([
-                    "-vf",
-                    self._build_sequence_video_scale_filter(width, height, settings),
-                ])
+                filters.append(self._build_sequence_video_scale_filter(width, height, settings))
             else:
                 # yuv420p requires even dimensions, including at Original size.
                 # Pad odd edges so source pixels keep their original size.
-                cmd.extend(["-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2"])
+                filters.append("pad=ceil(iw/2)*2:ceil(ih/2)*2")
+
+            # ASWF encoding guidance: OCIO works in RGB, followed by an
+            # explicit full-range RGB -> limited-range BT.709 YCbCr step.
+            filters.extend([
+                "format=gbrp16le",
+                "scale=in_range=full:out_range=tv:in_color_matrix=bt709:out_color_matrix=bt709",
+                "format=yuv420p",
+                f"setparams=range=limited:color_primaries=bt709:color_trc={transfer}:colorspace=bt709",
+            ])
+            cmd.extend([
+                "-vf", ",".join(filters),
+                "-color_range", "tv", "-colorspace", "bt709",
+                "-color_primaries", "bt709", "-color_trc", transfer,
+            ])
 
             metadata_policy = settings.get("metadata_policy", "Preserve")
             if metadata_policy == "Strip":
@@ -1048,6 +1114,7 @@ class ImageConverter:
                         process.wait(timeout=2)
                     except Exception:
                         process.kill()
+                    process.stderr.close()
                     elapsed = time.time() - start_time
                     return {
                         "success": False,
@@ -1066,6 +1133,7 @@ class ImageConverter:
                 if progress_callback:
                     progress_callback(mapped, f"Encoding video: {encode_progress:.1f}%")
 
+            process.stderr.close()
             process.wait()
             if process.returncode != 0:
                 return {

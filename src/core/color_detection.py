@@ -213,6 +213,9 @@ class ColorSpaceDetector:
         stem = file_path.stem
         name = file_path.name
 
+        if "acescg" in stem.lower():
+            return DetectionResult("ACEScg", "acescg filename")
+
         # Custom suffix maps by depth (images only)
         bit_depth = None if is_video else self._get_bit_depth(path)
         if bit_depth == 8:

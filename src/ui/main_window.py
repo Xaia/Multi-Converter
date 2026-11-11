@@ -877,21 +877,75 @@ class MainWindow(QMainWindow):
         self.drop_area.sequence_label.setText("\n".join(summaries))
         self.drop_area.sequence_label.setVisible(bool(sequences))
 
-        # Change mode only for newly imported sequences; removing inputs or a
-        # user's later mode change must not select sequence conversion again.
-        if (
-            self.tab_widget.currentIndex() != 2
-            and files
-            and all(Path(path).suffix.lower() in self.IMAGE_EXTENSIONS for path in files)
-            and any(added_files.intersection(group["files"]) for group in sequences)
-        ):
-            self.image_panel.image_output_mode_combo.setCurrentText("Video (Sequence -> MP4)")
-            self.tab_widget.setCurrentIndex(1)
+        self._auto_configure_import(files, added_files, sequences)
 
         self._media_probe_cache.clear()
         self._refresh_video_sequence_frame_defaults()
         if hasattr(self, "edit_panel"):
             self.edit_panel.sync_from_drop_files(files)
+
+    def _auto_configure_import(self, files: list, added_files: set, sequences: list):
+        """Choose defaults when a new kind of media is imported."""
+        extensions = {Path(path).suffix.lower() for path in files}
+        kind = None
+        if extensions and extensions <= self.IMAGE_EXTENSIONS:
+            if sequences:
+                kind = "sequence"
+            elif extensions == {".exr"}:
+                kind = "exr"
+            elif ".exr" not in extensions:
+                kind = "stills"
+            else:
+                kind = "images"
+        elif extensions and extensions <= self.VIDEO_EXTENSIONS:
+            kind = "video"
+
+        previous_kind = getattr(self, "_auto_import_kind", None)
+        self._auto_import_kind = kind
+        # Removing files, adding more of the same kind, and editing should
+        # preserve the user's current workflow and conversion settings.
+        if not added_files or kind is None or kind == previous_kind or self.tab_widget.currentIndex() == 2:
+            return
+
+        if kind == "video":
+            self.video_panel.video_output_mode_combo.setCurrentText("Video File")
+            self.tab_widget.setCurrentIndex(0)
+            self.statusbar.showMessage("Video detected — video conversion selected")
+            return
+
+        panel = self.image_panel
+        panel.image_output_mode_combo.setCurrentText(
+            "Video (Sequence -> MP4)" if kind == "sequence" else "Image Files"
+        )
+        # Keep detection per file, so overrides and mixed source spaces work.
+        panel.input_colorspace_combo.setCurrentText("Auto-detect")
+        if kind == "sequence":
+            panel.output_colorspace_combo.setCurrentText("sRGB - Display")
+            message = "Image sequence detected — MP4 with ACES SDR viewing selected"
+        elif kind == "exr":
+            if all(self._detector.detect(path, settings=self.app_settings).colorspace == "Raw" for path in files):
+                panel.image_format_combo.setCurrentText("EXR")
+                panel.output_colorspace_combo.setCurrentText("Raw (No Conversion)")
+                message = "EXR data maps detected — float output without color conversion selected"
+            else:
+                panel.image_format_combo.setCurrentText("JPEG")
+                panel.output_colorspace_combo.setCurrentText("sRGB - Display")
+                message = "EXR detected — JPEG with ACES SDR viewing selected"
+        elif kind == "stills":
+            panel.image_format_combo.setCurrentText("PNG")
+            # Display-ready photos should retain their appearance without
+            # applying an ACES rendering transform a second time.
+            panel.output_colorspace_combo.setCurrentText("sRGB - Texture")
+            depths = [self._detector._get_bit_depth(path) for path in files]
+            panel.bit_depth_combo.setCurrentText("16-bit Integer" if any(d in (16, 32) for d in depths) else "8-bit")
+            if all(self._detector.detect(path, settings=self.app_settings).colorspace == "Raw" for path in files):
+                panel.output_colorspace_combo.setCurrentText("Raw (No Conversion)")
+            message = "Still images detected — PNG image conversion selected"
+        else:
+            message = "Images detected — image conversion selected"
+
+        self.tab_widget.setCurrentIndex(1)
+        self.statusbar.showMessage(message)
 
     def _on_tab_changed(self, index: int):
         """Refresh panel state when switching tabs."""
@@ -1354,9 +1408,6 @@ class MainWindow(QMainWindow):
             if use_custom_ocio and settings.get("ocio_config") != "Custom..." and tool_paths.get("ocio_config_path"):
                 settings["ocio_config"] = "Custom..."
                 settings["ocio_config_path"] = tool_paths.get("ocio_config_path", "")
-            elif not use_custom_ocio and settings.get("ocio_config") == "Custom...":
-                settings["ocio_config"] = "Bundled (App Default)"
-                settings["ocio_config_path"] = ""
             settings["ffmpeg_path"] = tool_paths.get("ffmpeg_path") or self.video_converter.ffmpeg_path
             job_type = JobType.IMAGE
 
