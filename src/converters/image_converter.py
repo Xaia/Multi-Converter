@@ -277,6 +277,12 @@ class ImageConverter:
             info = {
                 "width": spec.width,
                 "height": spec.height,
+                "x": spec.x,
+                "y": spec.y,
+                "full_width": spec.full_width,
+                "full_height": spec.full_height,
+                "full_x": spec.full_x,
+                "full_y": spec.full_y,
                 "channels": spec.nchannels,
                 "format": spec.format.basetype,
                 "format_name": str(spec.format),
@@ -862,11 +868,48 @@ class ImageConverter:
             return "bt709"
         raise ValueError("MP4 output supports sRGB or Rec.1886 Rec.709; select one of those output spaces")
 
+    @staticmethod
+    def _normalize_to_display_window(buf) -> tuple[object, Optional[str]]:
+        """Normalize an OIIO ImageBuf to its display window (full ROI).
+
+        EXR files often carry a dataWindow that differs from displayWindow
+        (for example, overscan with edge-repeated/stretched pixels at top and
+        bottom, or a cropped bounding box). Cutting to ``roi_full`` crops
+        overscan, zero-fills uncovered display-window pixels, and resets the
+        origin to (0, 0).
+        """
+        spec = buf.spec()
+        if spec.full_width <= 0 or spec.full_height <= 0:
+            return buf, None
+
+        if (
+            spec.x == 0
+            and spec.y == 0
+            and spec.full_x == 0
+            and spec.full_y == 0
+            and spec.width == spec.full_width
+            and spec.height == spec.full_height
+        ):
+            return buf, None
+
+        roi_full = buf.roi_full
+        if not roi_full.defined:
+            return buf, None
+
+        normalized = oiio.ImageBufAlgo.cut(buf, roi_full)
+        if normalized.has_error:
+            return buf, normalized.geterror() or "Failed to normalize image display window"
+        return normalized, None
+
     def _prepare_frame_for_video(self, frame_path: str, output_png: str, settings: dict) -> Optional[str]:
         """Read one frame with OIIO/OCIO and write 16-bit RGB for video encoding."""
         buf = oiio.ImageBuf(frame_path)
         if buf.has_error:
             return buf.geterror() or f"Failed to read frame: {frame_path}"
+
+        buf, norm_error = self._normalize_to_display_window(buf)
+        if norm_error:
+            return norm_error
 
         try:
             spec = buf.spec()
@@ -1220,6 +1263,11 @@ class ImageConverter:
                 err = buf.geterror()
                 logger.error("OIIO read error for %s: %s", input_path, err)
                 return {"success": False, "output_path": None, "error": err}
+
+            buf, norm_error = self._normalize_to_display_window(buf)
+            if norm_error:
+                logger.error("OIIO display window error for %s: %s", input_path, norm_error)
+                return {"success": False, "output_path": None, "error": norm_error}
             
             if progress_callback:
                 progress_callback(20, "Processing color space...")

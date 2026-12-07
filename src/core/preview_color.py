@@ -75,6 +75,10 @@ class PreviewColorProcessor:
             buf = oiio.ImageBuf(input_path)
             if buf.has_error:
                 return False
+            buf, norm_error = self._converter._normalize_to_display_window(buf)
+            if norm_error:
+                return False
+            spec = buf.spec()
             pixels = buf.get_pixels(oiio.FLOAT)
             pixels = self._converter.apply_colorspace_transform(
                 pixels,
@@ -91,8 +95,8 @@ class PreviewColorProcessor:
             pixels = np.clip(pixels, 0.0, 1.0)
             pixels_u8 = (pixels * 255.0 + 0.5).astype(np.uint8)
 
-            spec = oiio.ImageSpec(buf.spec().width, buf.spec().height, 3, oiio.UINT8)
-            out = oiio.ImageBuf(spec)
+            out_spec = oiio.ImageSpec(spec.width, spec.height, 3, oiio.UINT8)
+            out = oiio.ImageBuf(out_spec)
             out.set_pixels(oiio.ROI.All, pixels_u8)
             return bool(out.write(output_path))
         except Exception:
