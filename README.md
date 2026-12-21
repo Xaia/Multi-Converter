@@ -1,199 +1,110 @@
+<div align="center">
+
+<img src="assets/icons/icon.svg" alt="Multi-Converter" width="96" height="96" />
+
 # Multi-Converter
 
-A fast native desktop conversion and quick-edit tool for **video, image sequences, and still images** built with **Rust + egui/wgpu**, native **OpenEXR 3.3**, native **OpenColorIO 2.5**, and **FFmpeg**.
+**Fast native video, image sequence, EXR/ACES & quick-edit desktop tool**  
+Built with **Rust**, **egui / wgpu**, native **OpenEXR 3.3**, native **OpenColorIO 2.5**, and **FFmpeg**.
 
-Multi-Converter is designed for workflows that go beyond simple format conversion. It combines a clean desktop UI with practical production features like **video ↔ image sequence conversion**, **OCIO-aware image transforms**, **EXR/JPG/PNG/TIFF support**, **batch queueing**, **per-file colorspace overrides**, and **artist-friendly presets**.
+[![Latest Release](https://img.shields.io/github/v/release/Xaia/Multi-Converter?color=4f7bb7&label=release)](https://github.com/Xaia/Multi-Converter/releases/latest)
+[![Website](https://img.shields.io/badge/website-multiconverter.xaia.ovh-10b981)](https://multiconverter.xaia.ovh/)
+[![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux-383c47)](https://github.com/Xaia/Multi-Converter/releases/latest)
+[![License](https://img.shields.io/badge/license-MIT-64748b)](LICENSE)
 
----
+[**Download v0.3.0**](https://github.com/Xaia/Multi-Converter/releases/latest) · [**Website**](https://multiconverter.xaia.ovh/) · [**Legacy Python Branch**](https://github.com/Xaia/Multi-Converter/tree/python-legacy)
 
-## Overview
-
-Multi-Converter helps you convert:
-
-- **Video files** into other video formats
-- **Video files** into **image sequences**
-- **Image files** into other image formats
-- **Image sequences** into **MP4 video**
-
-It is especially useful for workflows involving:
-
-- content creation
-- review exports
-- look development
-- comp / lighting / post workflows
-- EXR and ACES-based pipelines
-- quick batch conversion tasks
+</div>
 
 ---
 
-## Features
+## Screenshots
 
-### Video conversion
-- Convert between common video containers:
-  - MP4
-  - MOV
-  - MKV
-  - AVI
-  - WebM
-- Choose video and audio codecs
-- CRF, bitrate, and two-pass style quality controls
-- Resolution presets:
-  - Original
-  - 4K
-  - 1440p
-  - 1080p
-  - 720p
-  - 480p
-  - Custom
-- Frame rate conversion
-- Hardware acceleration options:
-  - NVIDIA NVENC
-  - AMD AMF
-  - Intel QSV
-  - VAAPI
-- Audio options:
-  - bitrate
-  - sample rate
-  - channel layout
-  - loudness normalization
-- Metadata preserve/strip policy
-- Output collision handling:
-  - increment filename
-  - overwrite
-  - skip existing
+### Video Tab — Conversion, Clip Range & Preview
+![Multi-Converter Video Tab](assets/screenshots/video-tab.jpg)
 
-### Video to image sequence
-- Convert video into:
-  - JPEG sequence
-  - PNG sequence
-  - EXR sequence
-- Full clip or time-range extraction
-- Start / end frame controls
-- Custom suffix support
-- Default EXR output colorspace support
-- Built-in quick presets:
-  - `MOV -> EXR (ACEScg)`
-  - `MP4 -> EXR (ACEScg)`
+### Image Tab — EXR, ACES/OCIO & Sequence → MP4
+![Multi-Converter Image Tab](assets/screenshots/image-tab.jpg)
 
-### Image conversion
-- Import defaults: EXR stills select JPEG with the ACES SDR display view;
-  ordinary stills select PNG, with data maps kept raw. Video clips select the
-  Video tab and numbered sequences select MP4. Adding more files of the same
-  kind preserves your chosen settings, and the Edit tab stays selected.
-- Convert between:
-  - EXR
-  - JPEG
-  - PNG
-  - TIFF
-- Bit depth handling by format
-- EXR compression support:
-  - **DWAA** *(default)*
-  - **DWAB**
-  - ZIP
-  - PIZ
-  - RLE
-  - None
-- DisplayWindow normalization on EXR reads (overscan cropped cleanly, cropped bounding boxes padded to black—no stretched edges)
-- EXR tile size options
-- JPEG quality control
-- PNG HDR tagging support (`cICP`)
-- Strip conflicting PNG metadata chunks when needed
+### Quick Edit Tab — Fast Cut, Trim, Audio Sync & Assemble
+![Multi-Converter Quick Edit Tab](assets/screenshots/quick-edit-tab.jpg)
+
+---
+
+## What It Does
+
+Multi-Converter replaces bloated multi-tool pipelines with one fast, artist-friendly app:
+
+| Workflow | Description |
+|---|---|
+| **Video ↔ Video** | Convert between `MP4`, `MOV`, `MKV`, `AVI`, and `WebM` with CRF, Bitrate, or Two-Pass encoding, HW acceleration (`NVENC`, `AMF`, `QSV`, `VAAPI`), scaling, FPS conversion, and audio controls. |
+| **Video → Image Sequence** | Extract frames directly to **EXR** (native **DWAA** default + DWAB/ZIP/PIZ/RLE/None with OCIO), `PNG`, or `JPEG` with interactive filmstrip/waveform clip trimming. |
+| **Image ↔ Image** | Convert `EXR`, `JPEG`, `PNG`, and `TIFF` with native OpenColorIO 2.5 transforms, strict `displayWindow` normalization, tiled EXR mipmaps, and PNG HDR `cICP` tagging. |
+| **Image Sequence → MP4** | Zero-temp-file parallel `rayon` pipeline streaming `rgb48le` directly into FFmpeg with explicit BT.709 limited-range color tags and sequence gap handling. |
+| **Quick Edit** | Lightweight single-track clip editor with real-time audio-synced playback (`cpal` + `ringbuf`), OCIO 3D LUT viewport previews, filmstrip/waveform strip, Auto-Split Shots, and single-pass joined or per-shot export. |
+
+---
+
+## Key Features
+
+### Color Management & OpenEXR
+- **Native OpenEXR 3.3.2 & OpenColorIO 2.5.1** linked via a thin C++ `cxx` bridge — no external Python or OIIO install required.
+- **DWAA compression by default** for EXR exports across all tabs (selectable: `DWAA`, `DWAB`, `ZIP`, `PIZ`, `RLE`, `None`) with adjustable DWA level.
+- **No stretched EXR edges** — `displayWindow` normalization crops overscan and zero-fills cropped `dataWindow` bounds on every read.
+- **Native tiled mipmap generation** (`MIPMAP_LEVELS`) for EXR outputs.
+- **Bundled ACES 1.3 config & LUTs** with custom `.ocio` config support and live GPU 3D LUT viewport previews.
+- **Smart auto-detection** — `acescg` filename precedence, chromaticities matching, data-map raw preservation, Shift/Ctrl multi-select, and per-file `Custom…` colorspace overrides.
+- **EXR Header Inspector** — right-click any `.exr` in the file list to inspect `displayWindow`, `dataWindow`, compression, bit depth, channels, and chromaticities.
+- **PNG HDR `cICP` tagging** — pure-Rust chunk injection for `BT.2100 PQ` and `BT.2100 HLG` with conflicting metadata removal.
 
 ### Quick Edit (Simple & Fast)
-- Single-track clip strip designed for quick, dirty edits (not a bloated NLE)
-- Real-time synchronized audio + video playback (`cpal` + `ringbuf` audio master clock + `wgpu` GPU viewport)
-- Live OCIO 3D LUT preview transform on the GPU viewport
-- Left/right clip trimming, split at playhead (`S`), drag-to-reorder, pink Sequence OUT marker (`O`), undo/redo (`Ctrl+Z` / `Ctrl+Y`)
-- Quick **Auto-Split Shots** modal (`sh0010`, `sh0020`, ...)
-- Single-pass FFmpeg `filter_complex` joined export (zero intermediate temp MP4s) and per-clip MP4 / EXR (DWAA ACEScg) / PNG / JPEG shot export
+Designed for **quick, dirty edits** — not a bloated NLE:
+- Real-time **audio + video synced playback** (`cpal` + `ringbuf` master clock + `wgpu` GPU viewport).
+- Single-track timeline with **filmstrip thumbnails**, **audio waveforms**, left/right trim grips, drag-to-reorder, and a pink **Sequence OUT** marker.
+- Fast keyboard shortcuts:
 
-### Image sequence to video
-- Convert image sequences into MP4
-- SDR sRGB and Rec.709 exports use 16-bit RGB intermediate frames, explicit
-  BT.709 RGB-to-YCbCr conversion, limited video range, and matching color tags.
-  Other display encodings require a separate HDR/wide-gamut video workflow.
-- Sequence grouping support
-- Optional auto-expansion when selecting one frame from a numbered sequence
-- Gap handling policies:
-  - Continue
-  - Hold Last
-  - Fail
-- Configurable FPS, codec, preset, and CRF
+| Shortcut | Action |
+|---|---|
+| `Space` | Play / Pause |
+| `←` / `→` (or `,` / `.`) | Step -1 / +1 frame |
+| `I` / `O` | Trim active clip In / Out to playhead |
+| `S` (or `Ctrl+K`) | Split clip at playhead |
+| `Shift+O` | Set Sequence OUT marker to playhead |
+| `Ctrl+Z` / `Ctrl+Shift+Z` (or `Ctrl+Y`) | Undo / Redo |
+| `Delete` / `Backspace` | Remove selected clip |
 
-### Color management
-- Input colorspace auto-detection
-- `acescg` in a filename takes precedence over metadata during auto-detection;
-  manual input selection and per-file overrides remain authoritative.
-- Manual input colorspace override
-- Per-file colorspace overrides
-- Output colorspace selection
-- OCIO config support
-- ACES-oriented workflows
-- EXR metadata colorspace tagging where applicable
+- **Auto-Split Shots** modal (`sh0010`, `sh0020`, …) with inline **Shot List** for fast renaming and jumping.
+- **Single-pass FFmpeg `filter_complex` export** for joined MP4s (no temp intermediate encodes) and per-clip shot export (`MP4`, `EXR DWAA ACEScg`, `PNG`, `JPEG`).
 
-### Workflow and UI
-- Dark themed PyQt6 interface
-- Drag-and-drop file input
-- Folder import support
-- Batch queue with concurrent job processing
-- Job retry / cancel / history actions
-- Output folder browsing
-- Progress tracking with ETA
-- Exportable reports (JSON / CSV)
-- Built-in presets plus user-saved presets
-- Settings dialog with live tool availability checks
-
-### Tooling and diagnostics
-- FFmpeg path management
-- Optional FFmpeg + FFprobe download flow
-- OpenImageIO path configuration
-- OCIO path/config setup
-- Diagnostics panel
-- Rotating application logs
-- Update-feed support
+### Batch Queue, Presets & Settings
+- Concurrent job queue with configurable parallel workers, **Preflight checks**, **Retry Job / Retry Failed**, **Cancel**, **Open Output Folder**, and **Copy Error**.
+- Live `P / R / C / F / S / X` job summary counters, blue→green gradient progress bar, completion banner, and automatic **Conversion Errors** summary modal.
+- Exportable **JSON** and **CSV** conversion reports.
+- Built-in & user-saved presets stored in `~/.config/multi-converter/presets/`.
+- Editable **Colorspace Auto-Detection Rules** (8/16/32-bit suffix maps, patterns, custom tokens) in **Settings**.
+- Rotating log file at `~/.config/multi-converter/logs/app.log`.
 
 ---
 
-## Supported file types
+## Downloads
 
-### Video input
-- `.mp4`
-- `.mov`
-- `.avi`
-- `.mkv`
-- `.webm`
+Grab the latest portable build from [**GitHub Releases**](https://github.com/Xaia/Multi-Converter/releases/latest):
 
-### Image input
-- `.exr`
-- `.jpg`
-- `.jpeg`
-- `.png`
-- `.tiff`
-- `.tif`
+| Platform | Archive | How to Run |
+|---|---|---|
+| **Windows (x64)** | `Multi-Converter-Windows-x64.zip` | Extract and run `Multi-Converter.exe` |
+| **Linux (x64)** | `Multi-Converter-Linux-x64.tar.gz` | Extract and run `./run-multi-converter.sh` |
+
+> **Requirement:** **FFmpeg** and **FFprobe** must be on your `PATH`, or configured under **Edit → Settings**.
 
 ---
 
-## Tech stack
+## Build from Source
 
-- **Rust** (`mc-native`, `mc-core`, `mc-edit`, `mc-app`)
-- **egui + wgpu (`eframe`)** GPU-accelerated desktop UI
-- **OpenEXR 3.3** (native C++ FFI via `cxx`, DWAA default)
-- **OpenColorIO 2.5** (native C++ FFI + baked GPU 3D LUTs)
-- **FFmpeg / FFprobe**
-- **cpal + ringbuf** (real-time synced audio playback)
-- **rayon + fast_image_resize** (parallel frame processing & SIMD resizing)
-
----
-
-## Requirements
-
+### Prerequisites
 - **Rust toolchain** (`rustup` / `cargo`, edition 2021)
-- **CMake + C++17 compiler** (Visual Studio Build Tools on Windows; `g++`/`clang++` + `ninja`/`make` on Linux) — only needed once to build `vendor/sdk/`
-- **FFmpeg & FFprobe** on `PATH` (or configured in app Settings)
-
----
-
-## Build & Run
+- **CMake + C++17 compiler** (Visual Studio Build Tools on Windows; `g++`, `ninja`, ALSA/X11/Wayland/Vulkan dev headers on Linux)
+- **FFmpeg & FFprobe**
 
 ### 1. Clone the repository
 ```bash
@@ -202,257 +113,62 @@ cd Multi-Converter
 ```
 
 ### 2. Build native OpenEXR + OpenColorIO SDKs (once)
-#### Windows (PowerShell)
+**Windows (PowerShell):**
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\build_native_deps.ps1
 ```
 
-#### Linux
+**Linux:**
 ```bash
 bash scripts/build_native_deps.sh
 ```
 
-### 3. Run or test
+### 3. Test & Run
 ```bash
 cargo test --workspace
 cargo run --release -p mc-app
 ```
 
-### 4. Package a standalone app (Windows / Linux)
-
-#### Windows
+### 4. Package a Portable Build
+**Windows (PowerShell):**
 ```powershell
-powershell -ExecutionPolicy Bypass -File scripts\package_windows.ps1
+powershell -ExecutionPolicy Bypass -File scripts\package_windows.ps1 -CreateZip
 ```
-Output: `dist/windows/Multi-Converter/Multi-Converter.exe` (portable folder with bundled OpenEXR/OCIO DLLs and `assets/ocio/ACES-1.3/`). Pass `-CreateZip` to also create a zip archive.
 
-#### Linux
+**Linux:**
 ```bash
 bash scripts/package_linux.sh
 ```
-Output: `dist/linux/Multi-Converter/Multi-Converter` (portable folder with `lib/*.so*`, `run-multi-converter.sh`, and `assets/ocio/ACES-1.3/`).
-
-The target computer needs **FFmpeg and FFprobe** on `PATH` or configured in app Settings.
 
 ---
 
-## Usage
-
-### Basic workflow
-1. Launch the app
-2. Drag files or folders into the input panel
-3. Choose either the **Video** or **Image** tab
-4. Select conversion settings
-5. Choose an output folder
-6. Click **Convert**
-7. Monitor progress in the jobs panel
-
-### Typical use cases
-
-#### Convert video to another video format
-- Add one or more video files
-- Select **Video File**
-- Choose container, codec, resolution, and quality settings
-- Start conversion
-
-#### Convert video to EXR sequence
-- Add a video file
-- Switch to **Image Sequence**
-- Choose **EXR**
-- Set frame range or full clip
-- Use `MOV -> EXR (ACEScg)` or `MP4 -> EXR (ACEScg)` for fast setup
-
-#### Convert EXR to JPG
-- Add EXR images
-- Open the **Image** tab
-- Select JPG output
-- Optionally use the built-in preset:
-  - `EXR (ACEScg) -> JPG`
-
-#### Convert image sequence to MP4
-- Add one or more numbered frames
-- Use **Video (Sequence -> MP4)** in the Image tab
-- Choose FPS, codec, preset, and CRF
-- Export to MP4
-
----
-
-## Presets
-
-### Built-in video presets
-- YouTube 1080p
-- YouTube 4K
-- Web VP9
-- High Quality Archive
-- MOV -> EXR (ACEScg)
-- MP4 -> EXR (ACEScg)
-
-### Built-in image presets
-- EXR (ACEScg) -> JPG
-
-### User presets
-You can save your own presets and reload them later.
-
-Preset storage location:
-- `~/.config/multi-converter/presets`
-
----
-
-## Settings and configuration
-
-The settings dialog allows you to configure:
-
-- FFmpeg executable path
-- OCIO config path
-- OpenImageIO Python module path
-- output collision policy
-- sequence gap handling policy
-- metadata policy
-- strict preflight behavior
-- diagnostics visibility
-- update-check preferences
-
-### Stored configuration
-Settings are stored in:
-
-- `~/.config/multi-converter/settings.json`
-
-Other app data locations:
-- presets: `~/.config/multi-converter/presets`
-- logs: `~/.config/multi-converter/logs/app.log`
-- downloaded tools: `~/.config/multi-converter/tools/ffmpeg-auto`
-
----
-
-## Project structure
+## Project Structure
 
 ```text
 Multi-Converter/
 ├── Cargo.toml
 ├── crates/
-│   ├── mc-native/        # cxx FFI bridge to OpenEXR 3.3 & OpenColorIO 2.5
-│   ├── mc-core/          # Conversion pipelines, sequence grouping, OCIO, job queue
+│   ├── mc-native/        # cxx C++ bridge to OpenEXR 3.3 & OpenColorIO 2.5
+│   ├── mc-core/          # Conversion pipelines, sequence grouping, preflight, job queue
 │   ├── mc-edit/          # Quick-edit timeline, synced audio/video playback, FFmpeg export
 │   └── mc-app/           # egui + wgpu desktop UI & GPU viewport shader
-├── assets/ocio/ACES-1.3/ # Bundled ACES 1.3 OCIO config & LUTs
+├── assets/
+│   ├── icons/            # New MC monogram SVG icons
+│   ├── ocio/ACES-1.3/    # Bundled ACES 1.3 OCIO config & LUTs
+│   └── screenshots/      # App screenshots
 ├── scripts/              # Native SDK build & Windows/Linux packaging scripts
 ├── icon.png
-├── README.md
 └── CHANGELOG.md
 ```
 
 ---
 
-## Highlights for production-style workflows
+## Tech Stack
 
-This project already includes a strong foundation for artist and pipeline-oriented work:
+- **Rust** (`egui` / `wgpu` via `eframe`, `rayon`, `fast_image_resize`, `cpal`, `ringbuf`)
+- **OpenEXR 3.3.2** & **OpenColorIO 2.5.1** (native C++ FFI via `cxx`)
+- **FFmpeg / FFprobe**
 
-- ACES / OCIO-aware image handling
-- EXR conversion options
-- per-file colorspace overrides
-- queue-based processing
-- conversion reports
-- diagnostics and logging
-- timeline-based clip range selection
-- sequence naming with frame numbering
-- tool validation inside the app
+## Previous Python Version
 
-That makes it useful not only as a general converter, but also as a base for more advanced studio-friendly tooling.
-
----
-
-## Roadmap ideas
-
-Potential future improvements include:
-
-- flexible sequence naming templates
-- OCIO-correct preview transforms
-- timeline filmstrip and waveform
-- pre-flight summary before conversion
-- bundled FFmpeg in packaged builds
-- ProRes / DNx presets
-- folder-tree batch conversion
-- watch folder workflows
-- LUT / CDL support
-- HDR metadata for video exports
-- ACES 2.x config options
-
-See:
-- `features.md`
-- `build_features.md`
-- `future_features.md`
-
-for more notes and planning details.
-
----
-
-## Development
-
-If you want to work on the app locally:
-
-```bash
-python main.py
-```
-
-The app entry point is:
-
-- `main.py`
-
-Main implementation code lives under:
-
-- `src/`
-
----
-
-## Changelog
-
-Project changes are tracked in:
-
-- `CHANGELOG.md`
-
----
-
-## Contributing
-
-Contributions, bug reports, and feature suggestions are welcome.
-
-Suggested contribution flow:
-
-1. Fork the repository
-2. Create a feature branch
-3. Make your changes
-4. Test locally
-5. Open a pull request
-
-If you are planning a larger feature, opening an issue first is a good idea.
-
----
-
-## License
-
-Add your preferred license here.
-
-If you have not chosen one yet, consider:
-- MIT
-- Apache-2.0
-- GPL-3.0
-
----
-
-## Acknowledgements
-
-This project is powered by excellent open-source tools including:
-
-- FFmpeg
-- OpenImageIO
-- OpenColorIO
-- PyQt6
-
----
-
-## Status
-
-Current app version in `main.py`:
-- `0.1.0`
-
-This project is already feature-rich and has a solid base for continued expansion into a more advanced media and pipeline conversion tool.
+The original Python/PyQt6 implementation is preserved on the [`python-legacy`](https://github.com/Xaia/Multi-Converter/tree/python-legacy) branch.
