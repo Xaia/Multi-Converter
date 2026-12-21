@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <defs>
+    <clipPath id="fav-bounds">
+      <rect x="64" y="160" width="384" height="192"/>
+    </clipPath>
+  </defs>
+  <rect x="0" y="0" width="64" height="64" rx="12" fill="#121418"/>
+  <rect x="3" y="3" width="58" height="58" rx="9" fill="none" stroke="#2c333e" stroke-width="1.5"/>
+  <g transform="scale(0.125)" clip-path="url(#fav-bounds)">
+    <line x1="172" y1="308" x2="256" y2="160" stroke="#4f7bb7" stroke-width="34" stroke-linecap="butt"/>
+    <line x1="90" y1="160" x2="178" y2="314" stroke="#121418" stroke-width="50" stroke-linecap="square"/>
+    <rect x="74" y="160" width="34" height="192" fill="#ebedf0"/>
+    <rect x="240" y="160" width="34" height="192" fill="#ebedf0"/>
+    <line x1="90" y1="160" x2="176" y2="310" stroke="#ebedf0" stroke-width="34" stroke-linecap="butt"/>
+    <rect x="74" y="160" width="34" height="34" fill="#ebedf0"/>
+    <path fill="#ebedf0" d="M 378,160 L 438,160 L 438,194 L 380,194 C 350,194 338,214 338,244 L 338,268 C 338,298 350,318 380,318 L 438,318 L 438,352 L 378,352 C 328,352 304,320 304,268 L 304,244 C 304,192 328,160 378,160 Z"/>
+  </g>
+</svg>
