@@ -1,6 +1,6 @@
 # Multi-Converter
 
-A modern desktop conversion tool for **video, image sequences, and still images** built with **Python + PyQt6**.
+A fast native desktop conversion and quick-edit tool for **video, image sequences, and still images** built with **Rust + egui/wgpu**, native **OpenEXR 3.3**, native **OpenColorIO 2.5**, and **FFmpeg**.
 
 Multi-Converter is designed for workflows that go beyond simple format conversion. It combines a clean desktop UI with practical production features like **video ↔ image sequence conversion**, **OCIO-aware image transforms**, **EXR/JPG/PNG/TIFF support**, **batch queueing**, **per-file colorspace overrides**, and **artist-friendly presets**.
 
@@ -87,16 +87,25 @@ It is especially useful for workflows involving:
   - TIFF
 - Bit depth handling by format
 - EXR compression support:
+  - **DWAA** *(default)*
+  - **DWAB**
   - ZIP
   - PIZ
-  - DWAA
-  - DWAB
+  - RLE
   - None
+- DisplayWindow normalization on EXR reads (overscan cropped cleanly, cropped bounding boxes padded to black—no stretched edges)
 - EXR tile size options
-- Optional mipmap generation
 - JPEG quality control
 - PNG HDR tagging support (`cICP`)
 - Strip conflicting PNG metadata chunks when needed
+
+### Quick Edit (Simple & Fast)
+- Single-track clip strip designed for quick, dirty edits (not a bloated NLE)
+- Real-time synchronized audio + video playback (`cpal` + `ringbuf` audio master clock + `wgpu` GPU viewport)
+- Live OCIO 3D LUT preview transform on the GPU viewport
+- Left/right clip trimming, split at playhead (`S`), drag-to-reorder, pink Sequence OUT marker (`O`), undo/redo (`Ctrl+Z` / `Ctrl+Y`)
+- Quick **Auto-Split Shots** modal (`sh0010`, `sh0020`, ...)
+- Single-pass FFmpeg `filter_complex` joined export (zero intermediate temp MP4s) and per-clip MP4 / EXR (DWAA ACEScg) / PNG / JPEG shot export
 
 ### Image sequence to video
 - Convert image sequences into MP4
@@ -166,46 +175,25 @@ It is especially useful for workflows involving:
 
 ## Tech stack
 
-- **Python**
-- **PyQt6**
-- **FFmpeg**
-- **OpenImageIO**
-- **OpenColorIO**
-- **NumPy**
-- **Pillow**
+- **Rust** (`mc-native`, `mc-core`, `mc-edit`, `mc-app`)
+- **egui + wgpu (`eframe`)** GPU-accelerated desktop UI
+- **OpenEXR 3.3** (native C++ FFI via `cxx`, DWAA default)
+- **OpenColorIO 2.5** (native C++ FFI + baked GPU 3D LUTs)
+- **FFmpeg / FFprobe**
+- **cpal + ringbuf** (real-time synced audio playback)
+- **rayon + fast_image_resize** (parallel frame processing & SIMD resizing)
 
 ---
 
 ## Requirements
 
-Install Python dependencies from `requirements.txt`:
-
-```bash
-pip install -r requirements.txt
-```
-
-Current dependencies:
-
-- `PyQt6>=6.5.0`
-- `ffmpeg-python>=0.2.0`
-- `pillow>=10.0.0`
-- `numpy>=1.24.0`
-- `pyperclip>=1.8.0`
-- `OpenImageIO>=2.5.11.0`
-- `opencolorio>=2.3.0`
-
-### External tools
-For full functionality, you may also need:
-
-- **FFmpeg / FFprobe**
-- **OpenImageIO**
-- **OpenColorIO config**
-
-The app includes settings for configuring these paths and checking whether they are available.
+- **Rust toolchain** (`rustup` / `cargo`, edition 2021)
+- **CMake + C++17 compiler** (Visual Studio Build Tools on Windows; `g++`/`clang++` + `ninja`/`make` on Linux) — only needed once to build `vendor/sdk/`
+- **FFmpeg & FFprobe** on `PATH` (or configured in app Settings)
 
 ---
 
-## Installation
+## Build & Run
 
 ### 1. Clone the repository
 ```bash
@@ -213,51 +201,38 @@ git clone https://github.com/Xaia/Multi-Converter.git
 cd Multi-Converter
 ```
 
-### 2. Create and activate a virtual environment
+### 2. Build native OpenEXR + OpenColorIO SDKs (once)
+#### Windows (PowerShell)
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\build_native_deps.ps1
+```
+
+#### Linux
+```bash
+bash scripts/build_native_deps.sh
+```
+
+### 3. Run or test
+```bash
+cargo test --workspace
+cargo run --release -p mc-app
+```
+
+### 4. Package a standalone app (Windows / Linux)
+
 #### Windows
-```bash
-python -m venv .venv
-.venv\Scripts\activate
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\package_windows.ps1
 ```
+Output: `dist/windows/Multi-Converter/Multi-Converter.exe` (portable folder with bundled OpenEXR/OCIO DLLs and `assets/ocio/ACES-1.3/`). Pass `-CreateZip` to also create a zip archive.
 
-#### macOS / Linux
+#### Linux
 ```bash
-python3 -m venv .venv
-source .venv/bin/activate
+bash scripts/package_linux.sh
 ```
+Output: `dist/linux/Multi-Converter/Multi-Converter` (portable folder with `lib/*.so*`, `run-multi-converter.sh`, and `assets/ocio/ACES-1.3/`).
 
-### 3. Install dependencies
-```bash
-pip install -r requirements.txt
-```
-
-### 4. Run the app
-```bash
-python main.py
-```
-
-### Build a standalone app (Windows / Linux)
-
-With your virtual environment activated, run from the repository:
-
-```bash
-python build.py
-```
-
-The script installs the app dependencies and PyInstaller, bundles the OCIO config
-and icon, and creates a folder containing the executable and its dependencies:
-
-- Windows: `dist/windows/Multi-Converter/Multi-Converter.exe`
-- Linux: `dist/linux/Multi-Converter/Multi-Converter`
-
-Build on each target OS: run on Windows for the Windows app, and on Linux for the
-Linux app. On Linux, build on the oldest distribution you intend to support.
-Share the entire `Multi-Converter` output folder, including `_internal`.
-The target computer needs FFmpeg and FFprobe on PATH or configured in app Settings;
-Linux also needs the system libraries required by Qt (such as X11/XCB or Wayland).
-
-For later builds, skip dependency installation with `python build.py --skip-install`.
-Use `python build.py --dist path/to/output` to choose a different output directory.
+The target computer needs **FFmpeg and FFprobe** on `PATH` or configured in app Settings.
 
 ---
 
@@ -353,17 +328,17 @@ Other app data locations:
 
 ```text
 Multi-Converter/
-├── main.py
-├── requirements.txt
-├── CHANGELOG.md
-├── features.md
-├── build_features.md
-├── future_features.md
+├── Cargo.toml
+├── crates/
+│   ├── mc-native/        # cxx FFI bridge to OpenEXR 3.3 & OpenColorIO 2.5
+│   ├── mc-core/          # Conversion pipelines, sequence grouping, OCIO, job queue
+│   ├── mc-edit/          # Quick-edit timeline, synced audio/video playback, FFmpeg export
+│   └── mc-app/           # egui + wgpu desktop UI & GPU viewport shader
+├── assets/ocio/ACES-1.3/ # Bundled ACES 1.3 OCIO config & LUTs
+├── scripts/              # Native SDK build & Windows/Linux packaging scripts
 ├── icon.png
-├── assets/
-├── scripts/
-├── src/
-└── tmp/
+├── README.md
+└── CHANGELOG.md
 ```
 
 ---

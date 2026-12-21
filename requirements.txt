@@ -1,9 +1,0 @@
-# Multi-Converter Dependencies
-PyQt6>=6.5.0
-ffmpeg-python>=0.2.0
-pillow>=10.0.0
-numpy>=1.24.0
-pyperclip>=1.8.0
-
-OpenImageIO>=2.5.11.0
-opencolorio>=2.3.0

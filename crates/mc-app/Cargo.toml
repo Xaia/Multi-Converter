@@ -1,0 +1,29 @@
+[package]
+name = "mc-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "Multi-Converter"
+path = "src/main.rs"
+
+[dependencies]
+mc-native = { path = "../mc-native" }
+mc-core = { path = "../mc-core" }
+mc-edit = { path = "../mc-edit" }
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+crossbeam-channel.workspace = true
+parking_lot.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+bytemuck.workspace = true
+eframe = { version = "0.31", default-features = false, features = ["wgpu", "default_fonts", "accesskit", "wayland", "x11"] }
+egui = "0.31"
+egui-wgpu = "0.31"
+rfd = "0.15"
+image = { version = "0.25", default-features = false, features = ["png"] }
+open = "5"
+arboard = "3"

@@ -1,0 +1,18 @@
+[package]
+name = "mc-native"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+cxx = "1"
+parking_lot.workspace = true
+
+[build-dependencies]
+cxx-build = "1"
+
+[dev-dependencies]
+tempfile.workspace = true

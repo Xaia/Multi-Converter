@@ -1,25 +1,24 @@
-# Virtual environments
+# Rust build artifacts
+/target/
+
+# Native C++ SDKs (OpenEXR / OpenColorIO built via scripts/build_native_deps.*)
+/vendor/
+
+# Packaged distributions & build outputs
+/dist/
+/dist_win/
+/dist_office/
+/build/
+
+# Python / legacy local environments & caches
 .venv/
 venv/
-# Python cache artifacts
 __pycache__/
 *.py[cod]
+*.egg-info/
 
-# Build artifacts
-build/
-dist/
-dist_*/
-dist-*/
-Multi-Converter.spec
-Multi-Converter-debug.spec
-__ocio_build__.spec
-__rth_ocio_preload__.py
-__pyinstaller_bootstrap__.py
-.vscode/launch.json
-.vscode/settings.json
+# IDE & OS files
 .vscode/
-tmp/exr/SkUSkMo_aprilia_racing_renderPrepMain_beauty_v010_acescg.1001_srgb--display.jpg
-tmp/exr/SkUSkMo_aprilia_racing_renderPrepMain_beauty_v010_acescg.1001_srgb--display.png
-tmp/exr/SkUSkMo_aprilia_racing_renderPrepMain_beauty_v010_acescg.1001_srgb--texture.jpg
-tmp/exr/SkUSkMo_aprilia_racing_renderPrepMain_beauty_v010_acescg.1001_srgb--texture.png
-tmp/exr/SkUSkMo_aprilia_racing_renderPrepMain_beauty_v010_acescg.1001.exr
+.idea/
+.DS_Store
+Thumbs.db

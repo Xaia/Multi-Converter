@@ -1,0 +1,23 @@
+[package]
+name = "mc-edit"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+mc-native = { path = "../mc-native" }
+mc-core = { path = "../mc-core" }
+anyhow.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+rayon.workspace = true
+crossbeam-channel.workspace = true
+parking_lot.workspace = true
+tracing.workspace = true
+regex.workspace = true
+cpal = "0.15"
+ringbuf = "0.4"
+
+[dev-dependencies]
+tempfile.workspace = true
