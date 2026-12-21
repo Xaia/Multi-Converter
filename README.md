@@ -7,7 +7,7 @@
 **Fast native video, image sequence, EXR/ACES & quick-edit desktop tool**  
 Built with **Rust**, **egui / wgpu**, native **OpenEXR 3.3**, native **OpenColorIO 2.5**, and **FFmpeg**.
 
-[![Latest Release](https://img.shields.io/github/v/release/Xaia/Multi-Converter?color=4f7bb7&label=release)](https://github.com/Xaia/Multi-Converter/releases/latest)
+[![Latest Release](https://img.shields.io/badge/release-v0.4.0-4f7bb7)](https://github.com/Xaia/Multi-Converter/releases/latest)
 [![Website](https://img.shields.io/badge/website-multiconverter.xaia.ovh-10b981)](https://multiconverter.xaia.ovh/)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux-383c47)](https://github.com/Xaia/Multi-Converter/releases/latest)
 [![License](https://img.shields.io/badge/license-MIT-64748b)](LICENSE)
@@ -90,10 +90,14 @@ Designed for **quick, dirty edits** — not a bloated NLE:
 
 Grab the latest portable build from [**GitHub Releases**](https://github.com/Xaia/Multi-Converter/releases/latest):
 
-| Platform | Archive | How to Run |
+| Platform | Package | How to Install / Run |
 |---|---|---|
 | **Windows (x64)** | `Multi-Converter-Windows-x64.zip` | Extract and run `Multi-Converter.exe` |
-| **Linux (x64)** | `Multi-Converter-Linux-x64.tar.gz` | Extract and run `./run-multi-converter.sh` |
+| **Linux (Universal)** | `Multi-Converter-0.4.0-x86_64.AppImage` | `chmod +x Multi-Converter-*.AppImage && ./Multi-Converter-*.AppImage` |
+| **Debian / Ubuntu / Mint** | `multi-converter_0.4.0_amd64.deb` | `sudo apt install ./multi-converter_0.4.0_amd64.deb` |
+| **Fedora / RHEL / openSUSE** | `multi-converter-0.4.0-1.x86_64.rpm` | `sudo dnf install ./multi-converter-0.4.0-1.x86_64.rpm` |
+| **Arch / Manjaro / CachyOS** | `multi-converter-0.4.0-1-x86_64.pkg.tar.zst` | `sudo pacman -U ./multi-converter-0.4.0-1-x86_64.pkg.tar.zst` |
+| **Linux (Portable)** | `Multi-Converter-Linux-x64.tar.gz` | Extract and run `./run-multi-converter.sh` |
 
 > **Requirement:** **FFmpeg** and **FFprobe** must be on your `PATH`, or configured under **Edit → Settings**.
 
