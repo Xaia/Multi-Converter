@@ -34,6 +34,17 @@ fn load_app_icon() -> Option<egui::IconData> {
             });
         }
     }
+    // Compile-time embedded fallback so the window icon always appears even if icon.png is absent.
+    let embedded = include_bytes!("../../../icon.png");
+    if let Ok(img) = image::load_from_memory(embedded) {
+        let rgba = img.into_rgba8();
+        let (width, height) = rgba.dimensions();
+        return Some(egui::IconData {
+            rgba: rgba.into_raw(),
+            width,
+            height,
+        });
+    }
     None
 }
 
