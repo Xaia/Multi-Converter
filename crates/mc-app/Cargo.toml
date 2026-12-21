@@ -24,7 +24,7 @@ eframe = { version = "0.31", default-features = false, features = ["wgpu", "defa
 egui = "0.31"
 egui-wgpu = "0.31"
 rfd = "0.15"
-image = { version = "0.25", default-features = false, features = ["png"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "tiff"] }
 open = "5"
 arboard = "3"
 

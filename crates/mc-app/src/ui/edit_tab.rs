@@ -25,15 +25,14 @@ use crate::theme::{
 use crate::viewport_gpu::viewport_paint_callback;
 
 const EDIT_MEDIA_EXTS: &[&str] = &[
-    "mp4", "mov", "avi", "mkv", "webm", "exr", "jpg", "jpeg", "png", "tif", "tiff",
+    "mp4", "mov", "avi", "mkv", "webm", "mxf", "m4v", "exr", "jpg", "jpeg", "png", "tif", "tiff",
 ];
-const EDIT_DISPLAY_VIEWS: &[&str] = &[
+const FALLBACK_DISPLAY_VIEWS: &[&str] = &[
     "Off (Raw)",
     "sRGB - Display",
     "Rec.1886 Rec.709 - Display",
-    "Rec.1886 Rec.2020 - Display",
+    "Display P3 - Display",
     "Rec.2100-PQ - Display",
-    "Rec.2100-HLG - Display",
 ];
 const EDIT_FPS_PRESETS: &[f64] = &[23.976, 24.0, 25.0, 29.97, 30.0, 48.0, 50.0, 60.0];
 
@@ -88,12 +87,14 @@ pub struct QuickEditUi {
     pub export_codec: String,
     pub export_crf: u8,
     pub export_lossless_cuts: bool,
-    pub shot_export_format_idx: usize, // 0=MP4, 1=EXR (DWAA), 2=PNG, 3=JPEG
+    pub shot_export_format_idx: usize, // 0=MP4, 1=EXR, 2=PNG, 3=JPEG
+    pub exr_compression: ExrCompression,
     pub show_shot_table: bool,
     pub auto_split: AutoSplitModalState,
     drag: DragAction,
     drag_anchor_x: f32,
     drag_orig_val: f64,
+    lut_ocio_spec: String,
     lut_cache: HashMap<String, Arc<BakedLut3D>>,
     thumb_cache: HashMap<String, Vec<TextureHandle>>,
 }
@@ -116,11 +117,13 @@ impl QuickEditUi {
             export_crf: 18,
             export_lossless_cuts: false,
             shot_export_format_idx: 0,
+            exr_compression: ExrCompression::Dwaa,
             show_shot_table: true,
             auto_split: AutoSplitModalState::default(),
             drag: DragAction::None,
             drag_anchor_x: 0.0,
             drag_orig_val: 0.0,
+            lut_ocio_spec: String::new(),
             lut_cache: HashMap::new(),
             thumb_cache: HashMap::new(),
         }
@@ -172,8 +175,7 @@ impl QuickEditUi {
             let (w, h) = grp
                 .files
                 .first()
-                .and_then(|f| mc_core::image_io::read_image_f32(f).ok())
-                .map(|im| (im.width, im.height))
+                .and_then(|f| probe_image_dimensions_fast(f))
                 .unwrap_or((1920, 1080));
             let id = self.state.add_clip(
                 MediaSource::ImageSequence {
@@ -254,25 +256,21 @@ impl QuickEditUi {
                 continue;
             }
             if let Some(prev) = self.playback.get_clip_preview(&clip.source) {
-                if !prev.thumbnails.is_empty() {
-                    let mut handles = Vec::with_capacity(prev.thumbnails.len());
-                    for (idx, frame) in prev.thumbnails.iter().enumerate() {
-                        let img = ColorImage::from_rgba_unmultiplied(
-                            [frame.width as usize, frame.height as usize],
-                            &frame.rgba,
-                        );
-                        let tex = ctx.load_texture(
-                            format!("qe_thumb_{key}_{idx}"),
-                            img,
-                            TextureOptions::LINEAR,
-                        );
-                        handles.push(tex);
-                    }
-                    self.thumb_cache.insert(key, handles);
-                } else {
-                    pending = true;
+                let mut handles = Vec::with_capacity(prev.thumbnails.len());
+                for (idx, frame) in prev.thumbnails.iter().enumerate() {
+                    let img = ColorImage::from_rgba_unmultiplied(
+                        [frame.width as usize, frame.height as usize],
+                        &frame.rgba,
+                    );
+                    let tex = ctx.load_texture(
+                        format!("qe_thumb_{key}_{idx}"),
+                        img,
+                        TextureOptions::LINEAR,
+                    );
+                    handles.push(tex);
                 }
-            } else {
+                self.thumb_cache.insert(key, handles);
+            } else if !self.playback.is_preview_ready(&clip.source) {
                 pending = true;
             }
         }
@@ -321,6 +319,36 @@ impl QuickEditUi {
         queue: &JobQueue,
     ) -> Option<String> {
         let mut status_toast: Option<String> = None;
+
+        // Invalidate LUT/thumbnail caches and refresh playback preview whenever OCIO config or view changes
+        let cur_ocio_spec = ocio
+            .map(|c| c.source_spec().to_string())
+            .unwrap_or_default();
+        if cur_ocio_spec != self.lut_ocio_spec {
+            self.lut_ocio_spec = cur_ocio_spec;
+            self.lut_cache.clear();
+            self.thumb_cache.clear();
+        }
+        // Auto-select sRGB - Display for EXR clips if user hasn't manually picked a view yet
+        if !self.user_chose_display && self.preview_display == "Off (Raw)" {
+            let has_exr = self.state.clips.iter().any(|c| match &c.source {
+                MediaSource::ImageSequence { frames, .. } => frames.first().is_some_and(|p| {
+                    p.extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("exr"))
+                }),
+                _ => false,
+            });
+            if has_exr {
+                self.preview_display = "sRGB - Display".into();
+            }
+        }
+        if self.playback.set_ocio_preview(ocio, &self.preview_display)
+            && !self.state.clips.is_empty()
+            && !self.playback.is_playing()
+        {
+            self.playback.seek_paused(&self.state, self.state.playhead);
+        }
 
         if self.playback.tick(&mut self.state) {
             ctx.request_repaint();
@@ -437,6 +465,8 @@ impl QuickEditUi {
                                     let first_f = self.first_frame_number;
                                     let mut remove_now = false;
                                     let mut seek_needed = false;
+                                    let mut push_undo_now = false;
+                                    let mut new_in_out: Option<(f64, f64)> = None;
                                     if let Some(clip) =
                                         self.state.clips.iter_mut().find(|c| c.id == sel_id)
                                     {
@@ -458,66 +488,74 @@ impl QuickEditUi {
                                         let out_f = first_f + (out_val * fps).round() as u64;
 
                                         form_row_compact(ui, "In / Out (s)", |ui, _w| {
-                                            if ui
-                                                .add(
-                                                    DragValue::new(&mut in_val)
-                                                        .speed(0.05)
-                                                        .range(
-                                                            0.0..=(out_val - MIN_CLIP_DURATION)
-                                                                .max(0.0),
-                                                        )
-                                                        .suffix(" s"),
-                                                )
-                                                .changed()
-                                            {
-                                                clip.source_in = in_val;
+                                            let r_in = ui.add(
+                                                DragValue::new(&mut in_val)
+                                                    .speed(0.05)
+                                                    .range(
+                                                        0.0..=(out_val - MIN_CLIP_DURATION)
+                                                            .max(0.0),
+                                                    )
+                                                    .suffix(" s"),
+                                            );
+                                            if r_in.drag_started() || (!r_in.dragged() && r_in.changed()) {
+                                                push_undo_now = true;
+                                            }
+                                            if r_in.changed() {
+                                                new_in_out = Some((in_val, out_val));
                                                 seek_needed = true;
                                             }
                                             ui.label(RichText::new("→").color(TEXT_MUTED));
-                                            if ui
-                                                .add(
-                                                    DragValue::new(&mut out_val)
-                                                        .speed(0.05)
-                                                        .range(
-                                                            (in_val + MIN_CLIP_DURATION).min(max_d)
-                                                                ..=max_d,
-                                                        )
-                                                        .suffix(" s"),
-                                                )
-                                                .changed()
-                                            {
-                                                clip.source_out = out_val;
+                                            let r_out = ui.add(
+                                                DragValue::new(&mut out_val)
+                                                    .speed(0.05)
+                                                    .range(
+                                                        (in_val + MIN_CLIP_DURATION).min(max_d)
+                                                            ..=max_d,
+                                                    )
+                                                    .suffix(" s"),
+                                            );
+                                            if r_out.drag_started() || (!r_out.dragged() && r_out.changed()) {
+                                                push_undo_now = true;
+                                            }
+                                            if r_out.changed() {
+                                                new_in_out = Some((in_val, out_val));
                                                 seek_needed = true;
                                             }
                                         });
 
                                         form_row_compact(ui, "Duration / Fr", |ui, _w| {
                                             let max_span = (max_d - clip.source_in).max(MIN_CLIP_DURATION);
-                                            if ui
-                                                .add(
-                                                    DragValue::new(&mut dur_val)
-                                                        .speed(0.05)
-                                                        .range(MIN_CLIP_DURATION..=max_span)
-                                                        .suffix(" s"),
-                                                )
-                                                .changed()
-                                            {
-                                                clip.source_out =
-                                                    (clip.source_in + dur_val).min(max_d);
+                                            let r_dur = ui.add(
+                                                DragValue::new(&mut dur_val)
+                                                    .speed(0.05)
+                                                    .range(MIN_CLIP_DURATION..=max_span)
+                                                    .suffix(" s"),
+                                            );
+                                            if r_dur.drag_started() || (!r_dur.dragged() && r_dur.changed()) {
+                                                push_undo_now = true;
+                                            }
+                                            if r_dur.changed() {
+                                                new_in_out = Some((
+                                                    clip.source_in,
+                                                    (clip.source_in + dur_val).min(max_d),
+                                                ));
                                                 seek_needed = true;
                                             }
                                             let max_frames = (max_span * fps).round().max(1.0) as u32;
-                                            if ui
-                                                .add(
-                                                    DragValue::new(&mut frames_val)
-                                                        .range(1..=max_frames)
-                                                        .suffix(" f"),
-                                                )
-                                                .changed()
-                                            {
-                                                clip.source_out = (clip.source_in
-                                                    + frames_val as f64 / fps)
-                                                    .min(max_d);
+                                            let r_fr = ui.add(
+                                                DragValue::new(&mut frames_val)
+                                                    .range(1..=max_frames)
+                                                    .suffix(" f"),
+                                            );
+                                            if r_fr.drag_started() || (!r_fr.dragged() && r_fr.changed()) {
+                                                push_undo_now = true;
+                                            }
+                                            if r_fr.changed() {
+                                                new_in_out = Some((
+                                                    clip.source_in,
+                                                    (clip.source_in + frames_val as f64 / fps)
+                                                        .min(max_d),
+                                                ));
                                                 seek_needed = true;
                                             }
                                         });
@@ -539,6 +577,17 @@ impl QuickEditUi {
                                         .clicked()
                                         {
                                             remove_now = true;
+                                        }
+                                    }
+                                    if push_undo_now {
+                                        self.state.push_undo();
+                                    }
+                                    if let Some((ni, no)) = new_in_out {
+                                        if let Some(clip) =
+                                            self.state.clips.iter_mut().find(|c| c.id == sel_id)
+                                        {
+                                            clip.source_in = ni;
+                                            clip.source_out = no;
                                         }
                                     }
                                     if seek_needed {
@@ -778,7 +827,10 @@ impl QuickEditUi {
                                         output_path: out,
                                         lossless_cut_copy: false,
                                         shot_sequence_format: None,
-                                        exr_compression: ExrCompression::Dwaa,
+                                        exr_compression: self.exr_compression,
+                                        first_frame_number: self.first_frame_number.min(u32::MAX as u64) as u32,
+                                        target_colorspace: "ACEScg".into(),
+                                        ocio_spec: ocio.map(|c| c.source_spec().to_string()),
                                     };
                                     queue.enqueue(JobPayload::Custom {
                                         label: format!("Assemble ({} clips)", st.clips.len()),
@@ -851,6 +903,31 @@ impl QuickEditUi {
                                         &mut self.export_lossless_cuts,
                                         "Fast lossless stream copy (-c copy)",
                                     );
+                                } else if self.shot_export_format_idx == 1 {
+                                    form_row_compact(ui, "EXR Comp", |ui, w| {
+                                        let cur = if self.exr_compression == ExrCompression::Dwaa {
+                                            "DWAA (Default)"
+                                        } else {
+                                            self.exr_compression.label()
+                                        };
+                                        ComboBox::from_id_salt("edit_shot_exr_comp")
+                                            .selected_text(cur)
+                                            .width(w)
+                                            .show_ui(ui, |ui| {
+                                                for &c in ExrCompression::ALL {
+                                                    let lbl = if c == ExrCompression::Dwaa {
+                                                        "DWAA (Default)"
+                                                    } else {
+                                                        c.label()
+                                                    };
+                                                    ui.selectable_value(
+                                                        &mut self.exr_compression,
+                                                        c,
+                                                        lbl,
+                                                    );
+                                                }
+                                            });
+                                    });
                                 }
 
                                 ui.add_space(4.0);
@@ -868,6 +945,7 @@ impl QuickEditUi {
                                         3 => Some(ImageFormat::Jpeg),
                                         _ => None,
                                     };
+                                    let ocio_spec = ocio.map(|c| c.source_spec().to_string());
                                     for clip in self.state.clips.clone() {
                                         let dir = out_dir.clone();
                                         let opts = EditExportOptions {
@@ -878,7 +956,10 @@ impl QuickEditUi {
                                             output_path: dir.clone(),
                                             lossless_cut_copy: self.export_lossless_cuts,
                                             shot_sequence_format: seq_fmt,
-                                            exr_compression: ExrCompression::Dwaa,
+                                            exr_compression: self.exr_compression,
+                                            first_frame_number: self.first_frame_number.min(u32::MAX as u64) as u32,
+                                            target_colorspace: "ACEScg".into(),
+                                            ocio_spec: ocio_spec.clone(),
                                         };
                                         let label = format!("Shot: {}", clip.name);
                                         queue.enqueue(JobPayload::Custom {
@@ -1127,21 +1208,57 @@ impl QuickEditUi {
                             }
 
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                let display_views: Vec<String> = {
+                                    let mut list = vec!["Off (Raw)".to_string()];
+                                    if let Some(cfg) = ocio {
+                                        let ds = cfg.displays();
+                                        if !ds.is_empty() {
+                                            list.extend(ds);
+                                        } else {
+                                            list.extend(
+                                                FALLBACK_DISPLAY_VIEWS
+                                                    .iter()
+                                                    .skip(1)
+                                                    .map(|d| (*d).to_string()),
+                                            );
+                                        }
+                                    } else {
+                                        list.extend(
+                                            FALLBACK_DISPLAY_VIEWS
+                                                .iter()
+                                                .skip(1)
+                                                .map(|d| (*d).to_string()),
+                                        );
+                                    }
+                                    list
+                                };
+                                if !display_views.iter().any(|d| d == &self.preview_display) {
+                                    self.preview_display = display_views
+                                        .get(1)
+                                        .cloned()
+                                        .unwrap_or_else(|| "Off (Raw)".into());
+                                }
                                 let prev_disp = self.preview_display.clone();
                                 ComboBox::from_id_salt("edit_ocio_view")
                                     .selected_text(&self.preview_display)
-                                    .width(150.0)
+                                    .width(155.0)
                                     .show_ui(ui, |ui| {
-                                        for &v in EDIT_DISPLAY_VIEWS {
+                                        for v in &display_views {
                                             ui.selectable_value(
                                                 &mut self.preview_display,
-                                                v.into(),
+                                                v.clone(),
                                                 v,
                                             );
                                         }
                                     });
                                 if self.preview_display != prev_disp {
                                     self.user_chose_display = true;
+                                    if self.playback.set_ocio_preview(ocio, &self.preview_display)
+                                        && !self.state.clips.is_empty()
+                                        && !self.playback.is_playing()
+                                    {
+                                        self.playback.seek_paused(&self.state, self.state.playhead);
+                                    }
                                 }
                                 ui.label(RichText::new("View").size(11.0).color(TEXT_MUTED));
                             });
@@ -1740,6 +1857,9 @@ impl QuickEditUi {
                                     && (pos.x - out_x).abs() <= 11.0
                                     && pos.y <= ruler_rect.max.y + 8.0
                                 {
+                                    if response.drag_started() {
+                                        self.state.push_undo();
+                                    }
                                     self.drag = DragAction::DragOutMarker;
                                     self.drag_orig_val = out_t;
                                 } else if pos.y <= ruler_rect.max.y {
@@ -1752,13 +1872,20 @@ impl QuickEditUi {
                                     clip_rects.iter().find(|(_, _, r)| r.contains(pos))
                                 {
                                     self.state.selected_id = Some(id);
-                                    let clip = &self.state.clips[idx];
+                                    let clip_in = self.state.clips[idx].source_in;
+                                    let clip_out = self.state.clips[idx].source_out;
                                     if (pos.x - crect.min.x).abs() <= 10.0 {
+                                        if response.drag_started() {
+                                            self.state.push_undo();
+                                        }
                                         self.drag = DragAction::TrimIn(id);
-                                        self.drag_orig_val = clip.source_in;
+                                        self.drag_orig_val = clip_in;
                                     } else if (pos.x - crect.max.x).abs() <= 10.0 {
+                                        if response.drag_started() {
+                                            self.state.push_undo();
+                                        }
                                         self.drag = DragAction::TrimOut(id);
-                                        self.drag_orig_val = clip.source_out;
+                                        self.drag_orig_val = clip_out;
                                     } else {
                                         self.drag = DragAction::Reorder(idx);
                                     }
@@ -1827,6 +1954,23 @@ impl QuickEditUi {
                     });
             });
     }
+}
+
+fn probe_image_dimensions_fast(path: &std::path::Path) -> Option<(u32, u32)> {
+    let is_exr = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("exr"));
+    if is_exr {
+        if let Ok(h) = mc_native::read_exr_header(path) {
+            return Some((h.full_width.max(1) as u32, h.full_height.max(1) as u32));
+        }
+    } else if let Ok((w, h)) = image::image_dimensions(path) {
+        return Some((w.max(1), h.max(1)));
+    }
+    mc_core::image_io::read_image_f32(path)
+        .ok()
+        .map(|im| (im.width.max(1), im.height.max(1)))
 }
 
 fn format_timecode(secs: f64, fps: f64) -> String {

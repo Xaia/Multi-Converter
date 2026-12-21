@@ -127,7 +127,7 @@ impl Default for QuickEditState {
 }
 
 impl QuickEditState {
-    fn push_undo(&mut self) {
+    pub fn push_undo(&mut self) {
         self.undo_stack.push(TimelineSnapshot {
             clips: self.clips.clone(),
             selected_id: self.selected_id,

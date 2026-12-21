@@ -7,7 +7,9 @@ use mc_core::settings::ImageFormat;
 use mc_core::video_converter::probe_media;
 use mc_edit::exporter::{export_joined_video, export_single_shot, EditExportOptions};
 use mc_edit::timeline::{MediaSource, QuickEditState};
-use mc_native::{read_exr_display_window, ExrCompression};
+use mc_native::{
+    read_exr_display_window, write_exr, ExrCompression, ExrWriteOptions, ACES_2_0_CG_URI,
+};
 use tempfile::tempdir;
 
 fn make_test_mp4(path: &Path, duration_secs: f64, color: &str, freq_hz: u32) -> bool {
@@ -90,6 +92,9 @@ fn single_pass_join_and_dwaa_exr_shot_export() {
         lossless_cut_copy: false,
         shot_sequence_format: None,
         exr_compression: ExrCompression::Dwaa,
+        first_frame_number: 1001,
+        target_colorspace: "ACEScg".into(),
+        ocio_spec: Some(ACES_2_0_CG_URI.into()),
     };
 
     let res = export_joined_video(&state, &opts, &cancel, |_, _| {});
@@ -138,4 +143,88 @@ fn single_pass_join_and_dwaa_exr_shot_export() {
         r > 0.3 && r > g * 3.0 && r > b * 3.0,
         "Unexpected ACEScg red pixel: ({r}, {g}, {b})"
     );
+}
+
+#[test]
+fn image_sequence_joined_mp4_and_single_shot_export() {
+    if Command::new("ffmpeg").arg("-version").output().is_err() {
+        eprintln!("Skipping FFmpeg integration test (ffmpeg unavailable)");
+        return;
+    }
+
+    let dir = tempdir().unwrap();
+    let mut frames = Vec::new();
+    let pixels = vec![0.25f32; 64 * 48 * 3];
+    for idx in 1001..=1004 {
+        let p = dir.path().join(format!("plate.{idx:04}.exr"));
+        write_exr(
+            &p,
+            64,
+            48,
+            3,
+            &pixels,
+            &ExrWriteOptions {
+                compression: ExrCompression::Dwaa,
+                half_float: true,
+                dwa_level: 45.0,
+                tile_size: 0,
+                generate_mipmaps: false,
+                colorspace: Some("ACEScg".into()),
+            },
+        )
+        .unwrap();
+        frames.push(p);
+    }
+
+    let mut state = QuickEditState::default();
+    state.fps = 24.0;
+    state.add_clip(
+        MediaSource::ImageSequence {
+            name: "plate".into(),
+            frames: frames.clone(),
+            fps: 24.0,
+        },
+        Some("sh/0010:test".into()), // test shot name sanitization too!
+        4.0 / 24.0,
+        64,
+        48,
+        24.0,
+        false,
+    );
+
+    let cancel = AtomicBool::new(false);
+    let joined_path = dir.path().join("seq_joined.mp4");
+    let opts = EditExportOptions {
+        ffmpeg_path: "ffmpeg".into(),
+        codec: "libx264".into(),
+        crf: 23,
+        preset: "ultrafast".into(),
+        output_path: joined_path.clone(),
+        lossless_cut_copy: false,
+        shot_sequence_format: None,
+        exr_compression: ExrCompression::Dwaa,
+        first_frame_number: 1001,
+        target_colorspace: "ACEScg".into(),
+        ocio_spec: Some(ACES_2_0_CG_URI.into()),
+    };
+
+    let res = export_joined_video(&state, &opts, &cancel, |_, _| {});
+    assert!(res.success, "ImageSequence joined export failed: {:?}", res.error);
+    assert!(joined_path.is_file());
+
+    let shot_dir = dir.path().join("shots_seq");
+    let shot_mp4 = export_single_shot(&state.clips[0], &shot_dir, &opts, &cancel, |_, _| {});
+    assert!(shot_mp4.success, "ImageSequence MP4 shot export failed: {:?}", shot_mp4.error);
+    assert!(shot_dir.join("sh_0010_test.mp4").is_file());
+
+    let exr_opts = EditExportOptions {
+        shot_sequence_format: Some(ImageFormat::Exr),
+        ..opts
+    };
+    let shot_exr = export_single_shot(&state.clips[0], &shot_dir, &exr_opts, &cancel, |_, _| {});
+    assert!(shot_exr.success, "ImageSequence EXR shot export failed: {:?}", shot_exr.error);
+    assert!(shot_dir
+        .join("sh_0010_test")
+        .join("sh_0010_test.1001.exr")
+        .is_file());
 }

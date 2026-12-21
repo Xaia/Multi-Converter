@@ -68,7 +68,7 @@ fn raw_data_regex() -> &'static Regex {
             r"_depth|_disp|_displacement|_zdisp|_normal|_nrm|_norm|_n(?:[^a-z]|$)|_mask",
             r"|_rough|_metal|_gloss|_spec|_ao|_cavity|_bump|_height|_opacity",
             r"|_roughness|_r(?:[^a-z]|$)|_roughnes|_specularity|_specs|_metalness|_metalnes",
-            r"|spcr|bmp|bump|hight|disp|rough|emm|emission|spec|norm|normal"
+            r"|spcr|bmp|bump|hight|disp|rough|spec|norm|normal"
         ))
         .unwrap()
     })
@@ -101,7 +101,8 @@ pub fn parse_custom_suffix_map(value: &str) -> Vec<(String, String)> {
     let mut out = Vec::new();
     for part in value.split(',') {
         let part = part.trim();
-        if let Some((suffix, cs)) = part.split_once('=') {
+        let pair = part.split_once('=').or_else(|| part.split_once(':'));
+        if let Some((suffix, cs)) = pair {
             let s = suffix.trim().to_ascii_lowercase();
             let c = cs.trim().to_string();
             if !s.is_empty() && !c.is_empty() {
@@ -222,7 +223,18 @@ pub fn detect_colorspace_with_hint(
     let bit_depth = if is_video {
         None
     } else {
-        hint.and_then(|h| h.bit_depth)
+        hint.and_then(|h| h.bit_depth).or_else(|| {
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.to_ascii_lowercase())
+                .unwrap_or_default();
+            match ext.as_str() {
+                "jpg" | "jpeg" | "png" => Some(8),
+                "exr" => Some(16),
+                _ => None,
+            }
+        })
     };
 
     if let Some(depth) = bit_depth {

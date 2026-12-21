@@ -134,22 +134,23 @@ fn main() {
 
     build.compile("mc_native_bridge");
 
-    println!("cargo:rustc-link-search=native={}", lib_dir.display());
-    #[cfg(not(target_os = "windows"))]
-    {
-        let lib64 = sdk_dir.join("lib64");
-        if lib64.exists() {
-            println!("cargo:rustc-link-search=native={}", lib64.display());
-        }
-        println!("cargo:rustc-link-arg=-Wl,-rpath,$ORIGIN");
-        println!("cargo:rustc-link-arg=-Wl,-rpath,{}", lib_dir.display());
-    }
-
     let search_lib_dir = if lib_dir.exists() {
         lib_dir.clone()
     } else {
         sdk_dir.join("lib64")
     };
+
+    println!("cargo:rustc-link-search=native={}", search_lib_dir.display());
+    #[cfg(not(target_os = "windows"))]
+    {
+        let lib64 = sdk_dir.join("lib64");
+        if lib64.exists() && lib64 != search_lib_dir {
+            println!("cargo:rustc-link-search=native={}", lib64.display());
+        }
+        println!("cargo:rustc-link-arg=-Wl,-rpath,$ORIGIN");
+        println!("cargo:rustc-link-arg=-Wl,-rpath,$ORIGIN/lib");
+        println!("cargo:rustc-link-arg=-Wl,-rpath,{}", search_lib_dir.display());
+    }
 
     for (label, prefixes) in [
         ("OpenColorIO", &["OpenColorIO"][..]),

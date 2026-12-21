@@ -8,8 +8,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use mc_core::image_io::read_image_f32;
+use mc_core::image_io::{read_image_f32, FloatImage};
 use mc_core::process_utils::configure_command;
+use mc_native::OcioConfig;
 use parking_lot::{Mutex, RwLock};
 use ringbuf::traits::{Consumer, Observer, Producer, Split};
 use ringbuf::HeapRb;
@@ -213,6 +214,8 @@ pub struct EditPlaybackEngine {
     frame_ring: Arc<Mutex<VecDeque<DecodedFrame>>>,
     previews: Arc<RwLock<HashMap<String, ClipMediaPreview>>>,
     previews_in_flight: Arc<Mutex<HashMap<String, bool>>>,
+    ocio_config: Arc<RwLock<Option<OcioConfig>>>,
+    preview_display: Arc<RwLock<String>>,
 }
 
 impl EditPlaybackEngine {
@@ -230,7 +233,32 @@ impl EditPlaybackEngine {
             frame_ring: Arc::new(Mutex::new(VecDeque::with_capacity(96))),
             previews: Arc::new(RwLock::new(HashMap::new())),
             previews_in_flight: Arc::new(Mutex::new(HashMap::new())),
+            ocio_config: Arc::new(RwLock::new(None)),
+            preview_display: Arc::new(RwLock::new("sRGB - Display".into())),
         }
+    }
+
+    /// Update the active OCIO config and preview display used for full-precision f32 EXR decoding.
+    /// Returns `true` if either changed (and clears buffered frames so the next seek re-renders).
+    pub fn set_ocio_preview(&self, ocio: Option<&OcioConfig>, display: &str) -> bool {
+        let new_spec = ocio.map(|c| c.source_spec().to_string());
+        let old_spec = self
+            .ocio_config
+            .read()
+            .as_ref()
+            .map(|c| c.source_spec().to_string());
+        let old_disp = self.preview_display.read().clone();
+        if old_spec == new_spec && old_disp == display {
+            return false;
+        }
+        *self.ocio_config.write() = ocio.cloned();
+        *self.preview_display.write() = display.to_string();
+        self.frame_ring.lock().clear();
+        true
+    }
+
+    pub fn is_preview_ready(&self, source: &MediaSource) -> bool {
+        self.previews.read().contains_key(&source.cache_key())
     }
 
     pub fn set_ffmpeg_path(&mut self, path: impl Into<String>) {
@@ -285,6 +313,8 @@ impl EditPlaybackEngine {
         let has_audio = clip.has_audio;
         let previews = self.previews.clone();
         let inflight = self.previews_in_flight.clone();
+        let ocio_cfg = self.ocio_config.read().clone();
+        let disp_name = self.preview_display.read().clone();
 
         thread::spawn(move || {
             let mut preview = ClipMediaPreview::default();
@@ -297,24 +327,47 @@ impl EditPlaybackEngine {
                 }
                 MediaSource::ImageSequence { frames, .. } => {
                     let count = frames.len().min(6);
+                    let thumb_disp = if disp_name == "Off (Raw)" {
+                        "sRGB - Display"
+                    } else {
+                        disp_name.as_str()
+                    };
                     for i in 0..count {
                         let idx = if count <= 1 {
                             0
                         } else {
                             i * (frames.len() - 1) / (count - 1)
                         };
-                        if let Ok(img) = read_image_f32(&frames[idx]) {
-                            if let Ok(small) = mc_core::image_io::resize_float_image(
+                        let frame_path = &frames[idx];
+                        let is_exr = frame_path
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .map(|e| e.eq_ignore_ascii_case("exr"))
+                            .unwrap_or(false);
+                        if let Ok(img) = read_image_f32(frame_path) {
+                            if let Ok(mut small) = mc_core::image_io::resize_float_image(
                                 &img,
                                 120,
                                 ((120.0 * img.height as f32 / img.width.max(1) as f32).round() as u32)
                                     .max(16),
                                 mc_core::settings::ResampleFilter::Bicubic,
                             ) {
+                                let rgba = if is_exr {
+                                    ocio_cfg
+                                        .as_ref()
+                                        .and_then(|cfg| {
+                                            scene_linear_to_display_rgba_u8(
+                                                &mut small, cfg, thumb_disp,
+                                            )
+                                        })
+                                        .unwrap_or_else(|| small.to_rgba_u8())
+                                } else {
+                                    small.to_rgba_u8()
+                                };
                                 preview.thumbnails.push(DecodedFrame {
                                     width: small.width,
                                     height: small.height,
-                                    rgba: Arc::new(small.to_rgba_u8()),
+                                    rgba: Arc::new(rgba),
                                     timeline_time: 0.0,
                                     clip_id: 0,
                                     is_scene_linear: false,
@@ -479,6 +532,8 @@ impl EditPlaybackEngine {
             }
         }
 
+        let ocio_cfg = self.ocio_config.read().clone();
+        let preview_disp = self.preview_display.read().clone();
         thread::spawn(move || {
             stream_video_segments(
                 &ffmpeg,
@@ -491,6 +546,8 @@ impl EditPlaybackEngine {
                 &gen_arc,
                 &ring_arc,
                 &current_arc,
+                ocio_cfg.as_ref(),
+                &preview_disp,
             );
         });
     }
@@ -632,6 +689,8 @@ fn stream_video_segments(
     gen_arc: &AtomicU64,
     ring_arc: &Mutex<VecDeque<DecodedFrame>>,
     current_arc: &RwLock<Option<DecodedFrame>>,
+    ocio_cfg: Option<&OcioConfig>,
+    preview_display: &str,
 ) {
     let mut acc = 0.0;
     for clip in clips {
@@ -773,13 +832,24 @@ fn stream_video_segments(
                                 img = r;
                             }
                         }
+                        let (rgba, still_linear) = if is_exr && preview_display != "Off (Raw)" {
+                            if let Some(mapped) = ocio_cfg.and_then(|cfg| {
+                                scene_linear_to_display_rgba_u8(&mut img, cfg, preview_display)
+                            }) {
+                                (mapped, false)
+                            } else {
+                                (img.to_rgba_u8(), true)
+                            }
+                        } else {
+                            (img.to_rgba_u8(), is_exr)
+                        };
                         let frame = DecodedFrame {
                             width: img.width,
                             height: img.height,
-                            rgba: Arc::new(img.to_rgba_u8()),
+                            rgba: Arc::new(rgba),
                             timeline_time: seg_start_tl + (offset as f64) / seq_fps,
                             clip_id: clip.id,
-                            is_scene_linear: is_exr,
+                            is_scene_linear: still_linear,
                         };
                         if offset == 0 {
                             *current_arc.write() = Some(frame.clone());
@@ -800,6 +870,17 @@ fn stream_video_segments(
         }
         acc += clip_dur;
     }
+}
+
+fn scene_linear_to_display_rgba_u8(
+    img: &mut FloatImage,
+    cfg: &OcioConfig,
+    display: &str,
+) -> Option<Vec<u8>> {
+    let proc = cfg.processor("ACEScg", display).ok()?;
+    let ch = img.channels.clamp(1, 4);
+    proc.apply_interleaved(&mut img.data, ch).ok()?;
+    Some(img.to_rgba_u8())
 }
 
 fn extract_waveform_peaks(ffmpeg: &str, path: &PathBuf, bins: usize) -> Vec<f32> {

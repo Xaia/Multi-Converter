@@ -6,7 +6,6 @@ use std::thread;
 
 use chrono::Utc;
 use crossbeam_channel::{unbounded, Sender};
-use mc_native::OcioConfig;
 use parking_lot::RwLock;
 use serde::Serialize;
 
@@ -163,30 +162,45 @@ impl JobQueue {
                             input_path,
                             settings,
                         } => {
-                            let ocio: Option<OcioConfig> = load_ocio_for_settings(&settings).ok();
-                            convert_image_file(
-                                &input_path,
-                                &settings,
-                                ocio.as_ref(),
-                                &cancel,
-                                &mut progress_cb,
-                            )
+                            let clean_out =
+                                settings.output_colorspace.replace(" (No Conversion)", "");
+                            let needs_ocio = !clean_out.starts_with("Raw")
+                                && settings.input_colorspace != clean_out;
+                            match load_ocio_for_settings(&settings) {
+                                Ok(cfg) => convert_image_file(
+                                    &input_path,
+                                    &settings,
+                                    Some(&cfg),
+                                    &cancel,
+                                    &mut progress_cb,
+                                ),
+                                Err(e) if needs_ocio => {
+                                    ConversionResult::err(format!("OCIO config error: {e}"), 0.0)
+                                }
+                                Err(_) => convert_image_file(
+                                    &input_path,
+                                    &settings,
+                                    None,
+                                    &cancel,
+                                    &mut progress_cb,
+                                ),
+                            }
                         }
                         JobPayload::SequenceToMp4 {
                             sequence_name,
                             files,
                             settings,
-                        } => {
-                            let ocio: Option<OcioConfig> = load_ocio_for_settings(&settings).ok();
-                            convert_sequence_to_video(
+                        } => match load_ocio_for_settings(&settings) {
+                            Ok(cfg) => convert_sequence_to_video(
                                 &sequence_name,
                                 &files,
                                 &settings,
-                                ocio.as_ref(),
+                                Some(&cfg),
                                 cancel.clone(),
                                 &mut progress_cb,
-                            )
-                        }
+                            ),
+                            Err(e) => ConversionResult::err(format!("OCIO config error: {e}"), 0.0),
+                        },
                         JobPayload::Custom { runner, .. } => runner(&cancel, &mut progress_cb),
                     };
 

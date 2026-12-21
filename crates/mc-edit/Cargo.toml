@@ -16,6 +16,7 @@ crossbeam-channel.workspace = true
 parking_lot.workspace = true
 tracing.workspace = true
 regex.workspace = true
+tempfile.workspace = true
 cpal = "0.15"
 ringbuf = "0.4"
 

@@ -42,6 +42,13 @@ pub mod ffi {
     }
 
     #[derive(Debug, Clone)]
+    pub struct OcioBuiltinConfigInfo {
+        pub name: String,
+        pub ui_name: String,
+        pub is_recommended: bool,
+    }
+
+    #[derive(Debug, Clone)]
     pub struct ExrWriteParams {
         pub width: u32,
         pub height: u32,
@@ -62,19 +69,32 @@ pub mod ffi {
         type OcioCpuProcHandle;
 
         fn ocio_version() -> String;
+        fn ocio_builtin_configs() -> Vec<OcioBuiltinConfigInfo>;
         fn ocio_config_from_file(path: &str) -> Result<UniquePtr<OcioConfigHandle>>;
+        fn ocio_config_from_builtin(name: &str) -> Result<UniquePtr<OcioConfigHandle>>;
         fn ocio_config_from_env() -> Result<UniquePtr<OcioConfigHandle>>;
+        fn ocio_config_name(cfg: &OcioConfigHandle) -> String;
         fn ocio_config_colorspaces(cfg: &OcioConfigHandle) -> Vec<String>;
+        fn ocio_config_scene_colorspaces(cfg: &OcioConfigHandle) -> Vec<String>;
+        fn ocio_config_all_colorspaces(cfg: &OcioConfigHandle) -> Vec<String>;
         fn ocio_config_displays(cfg: &OcioConfigHandle) -> Vec<String>;
+        fn ocio_config_views(cfg: &OcioConfigHandle, display: &str) -> Vec<String>;
         fn ocio_config_default_view(cfg: &OcioConfigHandle, display: &str) -> String;
         fn ocio_config_has_colorspace(cfg: &OcioConfigHandle, name: &str) -> bool;
         fn ocio_config_aliases(cfg: &OcioConfigHandle, name: &str) -> Vec<String>;
         fn ocio_config_is_scene_space(cfg: &OcioConfigHandle, name: &str) -> bool;
         fn ocio_config_is_display_space(cfg: &OcioConfigHandle, name: &str) -> bool;
+        #[allow(dead_code)]
         fn ocio_create_processor(
             cfg: &OcioConfigHandle,
             src: &str,
             dst: &str,
+        ) -> Result<UniquePtr<OcioCpuProcHandle>>;
+        fn ocio_create_processor_with_view(
+            cfg: &OcioConfigHandle,
+            src: &str,
+            dst: &str,
+            view: &str,
         ) -> Result<UniquePtr<OcioCpuProcHandle>>;
         fn ocio_create_display_processor(
             cfg: &OcioConfigHandle,

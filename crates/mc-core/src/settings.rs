@@ -2,8 +2,87 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 
-use mc_native::ExrCompression;
+use mc_native::{ExrCompression, OcioConfig, OcioError, ACES_2_0_CG_URI, ACES_2_0_STUDIO_URI};
 use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OcioProfile {
+    #[serde(rename = "ACES 2.0 CG")]
+    Aces20Cg,
+    #[serde(rename = "ACES 2.0 Studio")]
+    Aces20Studio,
+    #[serde(rename = "ACES 1.3 (Bundled)")]
+    Aces13Bundled,
+    #[serde(rename = "Custom")]
+    Custom,
+}
+
+impl Default for OcioProfile {
+    fn default() -> Self {
+        Self::Aces20Cg
+    }
+}
+
+impl OcioProfile {
+    pub const ALL: &'static [Self] = &[
+        Self::Aces20Cg,
+        Self::Aces20Studio,
+        Self::Aces13Bundled,
+        Self::Custom,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Aces20Cg => "ACES 2.0 CG (Built-in)",
+            Self::Aces20Studio => "ACES 2.0 Studio (Built-in)",
+            Self::Aces13Bundled => "ACES 1.3 (Bundled)",
+            Self::Custom => "Custom .ocio file…",
+        }
+    }
+
+    pub fn short_badge(self) -> &'static str {
+        match self {
+            Self::Aces20Cg => "ACES 2.0 CG",
+            Self::Aces20Studio => "ACES 2.0 Studio",
+            Self::Aces13Bundled => "ACES 1.3",
+            Self::Custom => "Custom OCIO",
+        }
+    }
+
+    pub fn effective_spec(self, custom_path: &str) -> Option<String> {
+        match self {
+            Self::Aces20Cg => Some(ACES_2_0_CG_URI.to_string()),
+            Self::Aces20Studio => Some(ACES_2_0_STUDIO_URI.to_string()),
+            Self::Aces13Bundled => None,
+            Self::Custom => {
+                let p = custom_path.trim();
+                if p.is_empty() {
+                    None
+                } else {
+                    Some(p.to_string())
+                }
+            }
+        }
+    }
+
+    pub fn load_config(self, custom_path: &str) -> Result<OcioConfig, OcioError> {
+        match self {
+            Self::Aces20Cg => OcioConfig::aces_2_0_cg(),
+            Self::Aces20Studio => OcioConfig::aces_2_0_studio(),
+            Self::Aces13Bundled => OcioConfig::bundled_default(),
+            Self::Custom => {
+                let p = custom_path.trim();
+                if p.is_empty() {
+                    Err(OcioError::ConfigNotFound(
+                        "Custom OCIO selected but path is empty".into(),
+                    ))
+                } else {
+                    OcioConfig::from_spec(p)
+                }
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CollisionPolicy {
@@ -293,6 +372,8 @@ pub struct ImageConversionSettings {
     pub exr_generate_mipmaps: bool,
     pub input_colorspace: String,
     pub output_colorspace: String,
+    pub ocio_profile: OcioProfile,
+    pub ocio_view: String,
     pub use_custom_ocio: bool,
     pub ocio_config_path: String,
     pub jpeg_quality: u8,
@@ -335,6 +416,8 @@ impl Default for ImageConversionSettings {
             exr_generate_mipmaps: false,
             input_colorspace: "Auto-detect".to_string(),
             output_colorspace: "ACEScg".to_string(),
+            ocio_profile: OcioProfile::Aces20Cg,
+            ocio_view: String::new(),
             use_custom_ocio: false,
             ocio_config_path: String::new(),
             jpeg_quality: 95,
@@ -389,10 +472,15 @@ pub struct VideoConversionSettings {
     // Clip & sequence extraction
     pub sequence_format: ImageFormat,
     pub sequence_exr_compression: ExrCompression,
+    pub sequence_exr_dwa_level: f32,
     pub sequence_colorspace: String,
+    pub ocio_profile: OcioProfile,
+    pub ocio_config_path: String,
     pub sequence_range_mode: SequenceRangeMode,
     pub sequence_start_frame: u32,
     pub sequence_end_frame: u32,
+    pub range_start_frame: u32,
+    pub range_end_frame: u32,
     pub sequence_start_time: f64,
     pub sequence_end_time: f64,
     pub sequence_frame_padding: usize,
@@ -430,10 +518,15 @@ impl Default for VideoConversionSettings {
             hw_accel: "None (CPU)".to_string(),
             sequence_format: ImageFormat::Exr,
             sequence_exr_compression: ExrCompression::Dwaa,
+            sequence_exr_dwa_level: 45.0,
             sequence_colorspace: "ACEScg".to_string(),
+            ocio_profile: OcioProfile::Aces20Cg,
+            ocio_config_path: String::new(),
             sequence_range_mode: SequenceRangeMode::FullClip,
             sequence_start_frame: 1001,
             sequence_end_frame: 1001,
+            range_start_frame: 1,
+            range_end_frame: 100,
             sequence_start_time: 0.0,
             sequence_end_time: 10.0,
             sequence_frame_padding: 4,
@@ -480,6 +573,7 @@ impl Default for ColorDetectionSettings {
 pub struct ToolPaths {
     pub ffmpeg_path: String,
     pub ffprobe_path: String,
+    pub ocio_profile: OcioProfile,
     pub ocio_config_path: String,
     pub use_custom_ocio: bool,
 }
@@ -489,8 +583,19 @@ impl Default for ToolPaths {
         Self {
             ffmpeg_path: String::new(),
             ffprobe_path: String::new(),
+            ocio_profile: OcioProfile::Aces20Cg,
             ocio_config_path: String::new(),
             use_custom_ocio: false,
+        }
+    }
+}
+
+impl ToolPaths {
+    pub fn resolved_ocio_profile(&self) -> OcioProfile {
+        if self.use_custom_ocio && self.ocio_profile != OcioProfile::Custom {
+            OcioProfile::Custom
+        } else {
+            self.ocio_profile
         }
     }
 }
@@ -502,6 +607,7 @@ pub struct ConversionPolicySettings {
     pub sequence_gap_policy: SequenceGapPolicy,
     pub metadata_policy: MetadataPolicy,
     pub strict_preflight: bool,
+    pub auto_expand_sequence: bool,
     pub max_workers: usize,
     pub show_diagnostics_menu: bool,
 }
@@ -513,6 +619,7 @@ impl Default for ConversionPolicySettings {
             sequence_gap_policy: SequenceGapPolicy::Continue,
             metadata_policy: MetadataPolicy::Preserve,
             strict_preflight: true,
+            auto_expand_sequence: true,
             max_workers: 2,
             show_diagnostics_menu: true,
         }

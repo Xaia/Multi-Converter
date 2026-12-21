@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -9,7 +9,8 @@ use std::time::Instant;
 
 use anyhow::{anyhow, Result};
 use crossbeam_channel::bounded;
-use mc_native::OcioConfig;
+use mc_native::{CpuProcessor, OcioConfig};
+use parking_lot::Mutex;
 use rayon::prelude::*;
 
 use crate::color_detection::detect_colorspace_with_hint;
@@ -88,11 +89,12 @@ impl ConversionResult {
 
 pub fn load_ocio_for_settings(settings: &ImageConversionSettings) -> Result<OcioConfig> {
     if settings.use_custom_ocio && !settings.ocio_config_path.trim().is_empty() {
-        let p = Path::new(settings.ocio_config_path.trim());
-        OcioConfig::from_file(p).map_err(|e| anyhow!("{e}"))
-    } else {
-        OcioConfig::bundled_default().map_err(|e| anyhow!("{e}"))
+        return OcioConfig::from_spec(settings.ocio_config_path.trim()).map_err(|e| anyhow!("{e}"));
     }
+    settings
+        .ocio_profile
+        .load_config(&settings.ocio_config_path)
+        .map_err(|e| anyhow!("{e}"))
 }
 
 pub fn apply_colorspace_transform(
@@ -102,6 +104,17 @@ pub fn apply_colorspace_transform(
     input_cs: &str,
     output_cs: &str,
 ) -> Result<()> {
+    apply_colorspace_transform_with_view(ocio, pixels, channels, input_cs, output_cs, "")
+}
+
+pub fn apply_colorspace_transform_with_view(
+    ocio: Option<&OcioConfig>,
+    pixels: &mut [f32],
+    channels: u32,
+    input_cs: &str,
+    output_cs: &str,
+    view: &str,
+) -> Result<()> {
     let clean_out = output_cs.replace(" (No Conversion)", "");
     if input_cs == clean_out || input_cs == "Raw" || clean_out.starts_with("Raw") {
         return Ok(());
@@ -110,7 +123,7 @@ pub fn apply_colorspace_transform(
         anyhow!("OpenColorIO and a valid config are required for color conversion")
     })?;
     let proc = cfg
-        .processor(input_cs, &clean_out)
+        .processor_with_view(input_cs, &clean_out, view)
         .map_err(|e| anyhow!("{e}"))?;
     proc.apply_interleaved(pixels, channels)
         .map_err(|e| anyhow!("{e}"))
@@ -122,6 +135,7 @@ pub fn sequence_video_colorspace(settings: &ImageConversionSettings) -> String {
         out,
         "" | "ACEScg"
             | "ACES2065-1"
+            | "ACEScct"
             | "Linear Rec.709 (sRGB)"
             | "Raw"
             | "Raw (No Conversion)"
@@ -134,7 +148,10 @@ pub fn sequence_video_colorspace(settings: &ImageConversionSettings) -> String {
 
 pub fn sequence_video_transfer(output_cs: &str) -> Result<&'static str> {
     match output_cs {
-        "sRGB - Display" | "sRGB - Texture" => Ok("iec61966-2-1"),
+        "sRGB - Display"
+        | "sRGB - Texture"
+        | "sRGB Encoded Rec.709 (sRGB)"
+        | "Gamma 2.2 Rec.709 - Display" => Ok("iec61966-2-1"),
         "Rec.1886 Rec.709 - Display" => Ok("bt709"),
         _ => Err(anyhow!(
             "MP4 output supports sRGB or Rec.1886 Rec.709; select one of those output spaces"
@@ -202,25 +219,27 @@ fn strip_colorspace_suffix(stem: &str, settings: &ImageConversionSettings) -> St
     tokens.sort_by(|a, b| b.len().cmp(&a.len()));
     tokens.dedup();
 
+    // UTF-8 & dot-safe suffix stripping: find trailing separator ('_' or '-') and compare normalized suffix.
     let norm = |s: &str| s.replace(' ', "-").replace('.', "").to_ascii_lowercase();
     let mut cleaned = stem.to_string();
     loop {
-        let mut matched = false;
-        let norm_c = norm(&cleaned);
-        for tok in &tokens {
-            for sep in ['_', '-'] {
-                let pat = format!("{sep}{tok}");
-                if norm_c.ends_with(&pat) && cleaned.len() > pat.len() {
-                    cleaned.truncate(cleaned.len() - pat.len());
-                    matched = true;
+        let mut matched_cut: Option<usize> = None;
+        for (byte_idx, ch) in cleaned.char_indices().rev() {
+            if byte_idx == 0 {
+                break;
+            }
+            if ch == '_' || ch == '-' {
+                let tail = &cleaned[byte_idx + ch.len_utf8()..];
+                let norm_tail = norm(tail);
+                if tokens.iter().any(|tok| norm_tail == *tok) {
+                    matched_cut = Some(byte_idx);
                     break;
                 }
             }
-            if matched {
-                break;
-            }
         }
-        if !matched {
+        if let Some(cut) = matched_cut {
+            cleaned.truncate(cut);
+        } else {
             break;
         }
     }
@@ -356,8 +375,14 @@ pub fn convert_image_file(
     };
 
     on_progress(35.0, format!("Converting: {input_cs} → {output_cs}"));
-    if let Err(e) = apply_colorspace_transform(ocio, &mut img.data, img.channels, &input_cs, &output_cs)
-    {
+    if let Err(e) = apply_colorspace_transform_with_view(
+        ocio,
+        &mut img.data,
+        img.channels,
+        &input_cs,
+        &output_cs,
+        &settings.ocio_view,
+    ) {
         return ConversionResult::err(format!("{e}"), start.elapsed().as_secs_f64());
     }
 
@@ -627,6 +652,8 @@ pub fn convert_sequence_to_video(
     let ocio_owned = ocio.cloned();
     let out_cs_owned = output_cs.clone();
     let cancel_prod = cancel.clone();
+    let proc_cache: Arc<Mutex<HashMap<String, Arc<CpuProcessor>>>> =
+        Arc::new(Mutex::new(HashMap::new()));
 
     let producer = thread::spawn(move || {
         // Process in batches of `lookahead` so frames arrive near-in-order with bounded RAM.
@@ -664,13 +691,38 @@ pub fn convert_sequence_to_video(
                         } else {
                             settings_arc.input_colorspace.clone()
                         };
-                        apply_colorspace_transform(
-                            ocio_owned.as_ref(),
-                            &mut img.data,
-                            img.channels,
-                            &in_cs,
-                            &out_cs_owned,
-                        )?;
+                        let clean_out = out_cs_owned.replace(" (No Conversion)", "");
+                        if in_cs != clean_out && in_cs != "Raw" && !clean_out.starts_with("Raw") {
+                            let cache_key = format!(
+                                "{in_cs}=>{clean_out}|{}",
+                                settings_arc.ocio_view.trim()
+                            );
+                            let proc_arc = {
+                                let guard = proc_cache.lock();
+                                guard.get(&cache_key).cloned()
+                            };
+                            let proc_arc = match proc_arc {
+                                Some(p) => p,
+                                None => {
+                                    let cfg = ocio_owned.as_ref().ok_or_else(|| {
+                                        anyhow!("OpenColorIO and a valid config are required for color conversion")
+                                    })?;
+                                    let p = Arc::new(
+                                        cfg.processor_with_view(
+                                            &in_cs,
+                                            &clean_out,
+                                            &settings_arc.ocio_view,
+                                        )
+                                        .map_err(|e| anyhow!("{e}"))?,
+                                    );
+                                    proc_cache.lock().insert(cache_key, p.clone());
+                                    p
+                                }
+                            };
+                            proc_arc
+                                .apply_interleaved(&mut img.data, img.channels)
+                                .map_err(|e| anyhow!("{e}"))?;
+                        }
                         Ok(img.to_rgb_u16_le_bytes())
                     })();
                     (idx, res)

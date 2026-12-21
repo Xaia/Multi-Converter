@@ -15,8 +15,8 @@ use mc_core::sequence::{
 };
 use mc_core::settings::{
     delete_user_preset, load_user_presets, save_user_preset, AppSettings, BitDepth,
-    ImageConversionSettings, ImageFormat, ImageOutputMode, UserPreset, VideoConversionSettings,
-    VideoOutputMode,
+    ImageConversionSettings, ImageFormat, ImageOutputMode, OcioProfile, UserPreset,
+    VideoConversionSettings, VideoOutputMode,
 };
 use mc_core::video_converter::detect_available_hw_encoders;
 use mc_native::OcioConfig;
@@ -38,7 +38,7 @@ use crate::ui::image_panel::show_image_panel;
 use crate::ui::video_panel::{show_video_panel, VideoClipPreviewState};
 
 const MEDIA_EXTENSIONS: &[&str] = &[
-    "mp4", "mov", "avi", "mkv", "webm", "exr", "jpg", "jpeg", "png", "tif", "tiff",
+    "mp4", "mov", "avi", "mkv", "webm", "mxf", "m4v", "exr", "jpg", "jpeg", "png", "tif", "tiff",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,6 +74,7 @@ pub struct MultiConverterApp {
     was_busy: bool,
     batch_start: Option<Instant>,
     last_done_banner: Option<String>,
+    last_output_dir: Option<PathBuf>,
     quick_edit: QuickEditUi,
     dialogs: DialogStates,
     status_message: String,
@@ -83,20 +84,21 @@ impl MultiConverterApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         apply_studio_theme(&cc.egui_ctx);
 
-        let app_settings = AppSettings::load();
+        let mut app_settings = AppSettings::load();
+        app_settings.tool_paths.ocio_profile = app_settings.tool_paths.resolved_ocio_profile();
+        app_settings.tool_paths.use_custom_ocio =
+            app_settings.tool_paths.ocio_profile == OcioProfile::Custom;
         let ffmpeg = app_settings.effective_ffmpeg();
         let ffprobe = app_settings.effective_ffprobe();
         let workers = app_settings.conversion.max_workers.clamp(1, 8);
 
-        let ocio_config = if app_settings.tool_paths.use_custom_ocio
-            && !app_settings.tool_paths.ocio_config_path.trim().is_empty()
-        {
-            OcioConfig::from_file(Path::new(app_settings.tool_paths.ocio_config_path.trim()))
-                .ok()
-                .or_else(|| OcioConfig::bundled_default().ok())
-        } else {
-            OcioConfig::bundled_default().ok()
-        };
+        let ocio_config = app_settings
+            .tool_paths
+            .ocio_profile
+            .load_config(&app_settings.tool_paths.ocio_config_path)
+            .ok()
+            .or_else(|| OcioConfig::aces_2_0_cg().ok())
+            .or_else(|| OcioConfig::bundled_default().ok());
 
         let hw_encoders = detect_available_hw_encoders(&ffmpeg);
         let user_presets = load_user_presets();
@@ -104,11 +106,19 @@ impl MultiConverterApp {
         let mut video_settings = VideoConversionSettings::default();
         video_settings.ffmpeg_path = ffmpeg.clone();
         video_settings.ffprobe_path = ffprobe;
+        video_settings.ocio_profile = app_settings.tool_paths.ocio_profile;
+        video_settings.ocio_config_path = app_settings.tool_paths.ocio_config_path.clone();
 
         let mut image_settings = ImageConversionSettings::default();
         image_settings.ffmpeg_path = ffmpeg.clone();
+        image_settings.ocio_profile = app_settings.tool_paths.ocio_profile;
         image_settings.use_custom_ocio = app_settings.tool_paths.use_custom_ocio;
         image_settings.ocio_config_path = app_settings.tool_paths.ocio_config_path.clone();
+
+        let quick_edit = QuickEditUi::new(ffmpeg);
+        quick_edit
+            .playback
+            .set_ocio_preview(ocio_config.as_ref(), &quick_edit.preview_display);
 
         Self {
             active_tab: ActiveTab::Video,
@@ -129,23 +139,24 @@ impl MultiConverterApp {
             was_busy: false,
             batch_start: None,
             last_done_banner: None,
-            quick_edit: QuickEditUi::new(ffmpeg),
+            last_output_dir: None,
+            quick_edit,
             dialogs: DialogStates::default(),
             status_message: "Ready — drop video or image files anywhere".into(),
         }
     }
 
     fn reload_ocio(&mut self) {
-        self.ocio_config = if self.app_settings.tool_paths.use_custom_ocio
-            && !self.app_settings.tool_paths.ocio_config_path.trim().is_empty()
-        {
-            OcioConfig::from_file(Path::new(
-                self.app_settings.tool_paths.ocio_config_path.trim(),
-            ))
-            .ok()
-        } else {
-            OcioConfig::bundled_default().ok()
-        };
+        let profile = self.app_settings.tool_paths.resolved_ocio_profile();
+        self.app_settings.tool_paths.ocio_profile = profile;
+        self.app_settings.tool_paths.use_custom_ocio = profile == OcioProfile::Custom;
+        self.ocio_config = profile
+            .load_config(&self.app_settings.tool_paths.ocio_config_path)
+            .ok();
+        self.quick_edit.playback.set_ocio_preview(
+            self.ocio_config.as_ref(),
+            &self.quick_edit.preview_display,
+        );
     }
 
     fn refresh_colorspace_indicators(&mut self) {
@@ -164,9 +175,15 @@ impl MultiConverterApp {
     fn sync_tool_paths(&mut self) {
         let ff = self.app_settings.effective_ffmpeg();
         let fp = self.app_settings.effective_ffprobe();
+        let profile = self.app_settings.tool_paths.resolved_ocio_profile();
+        self.app_settings.tool_paths.ocio_profile = profile;
+        self.app_settings.tool_paths.use_custom_ocio = profile == OcioProfile::Custom;
         self.video_settings.ffmpeg_path = ff.clone();
         self.video_settings.ffprobe_path = fp;
+        self.video_settings.ocio_profile = profile;
+        self.video_settings.ocio_config_path = self.app_settings.tool_paths.ocio_config_path.clone();
         self.image_settings.ffmpeg_path = ff.clone();
+        self.image_settings.ocio_profile = profile;
         self.image_settings.use_custom_ocio = self.app_settings.tool_paths.use_custom_ocio;
         self.image_settings.ocio_config_path = self.app_settings.tool_paths.ocio_config_path.clone();
         self.quick_edit.playback.set_ffmpeg_path(ff.clone());
@@ -199,8 +216,11 @@ impl MultiConverterApp {
     fn add_paths(&mut self, incoming: Vec<PathBuf>) {
         let had_files_before = !self.files.is_empty();
         let mut expanded = Vec::new();
+        let mut loose_images = Vec::new();
         for p in incoming {
-            if p.is_file() && (is_image_path(&p) || is_video_path(&p)) {
+            if p.is_file() && is_image_path(&p) {
+                loose_images.push(p);
+            } else if p.is_file() && is_video_path(&p) {
                 expanded.push(p);
             } else if p.is_dir() {
                 if let Ok(entries) = fs::read_dir(&p) {
@@ -212,6 +232,15 @@ impl MultiConverterApp {
                     dir_files.sort();
                     expanded.extend(dir_files);
                 }
+            }
+        }
+        if !loose_images.is_empty() {
+            if self.app_settings.conversion.auto_expand_sequence {
+                for grp in group_image_sequences(&loose_images) {
+                    expanded.extend(grp.files);
+                }
+            } else {
+                expanded.extend(loose_images);
             }
         }
         if expanded.is_empty() {
@@ -376,6 +405,8 @@ impl MultiConverterApp {
                 settings.metadata_policy = self.app_settings.conversion.metadata_policy;
                 settings.ffmpeg_path = self.app_settings.effective_ffmpeg();
                 settings.ffprobe_path = self.app_settings.effective_ffprobe();
+                settings.ocio_profile = self.app_settings.tool_paths.resolved_ocio_profile();
+                settings.ocio_config_path = self.app_settings.tool_paths.ocio_config_path.clone();
                 for path in &all_paths {
                     self.job_queue.enqueue(JobPayload::Video {
                         input_path: path.clone(),
@@ -547,17 +578,7 @@ impl MultiConverterApp {
                                 ui.close_menu();
                             }
                             ui.separator();
-                            if ui.button("MOV → EXR (ACEScg DWAA)").clicked() {
-                                self.active_tab = ActiveTab::Video;
-                                self.video_settings.output_mode = VideoOutputMode::ImageSequence;
-                                self.video_settings.sequence_format = ImageFormat::Exr;
-                                self.video_settings.sequence_exr_compression =
-                                    mc_native::ExrCompression::Dwaa;
-                                self.video_settings.sequence_colorspace = "ACEScg".into();
-                                self.video_settings.suffix = "_acescg".into();
-                                ui.close_menu();
-                            }
-                            if ui.button("MP4 → EXR (ACEScg DWAA)").clicked() {
+                            if ui.button("Video → EXR (ACEScg DWAA)").clicked() {
                                 self.active_tab = ActiveTab::Video;
                                 self.video_settings.output_mode = VideoOutputMode::ImageSequence;
                                 self.video_settings.sequence_format = ImageFormat::Exr;
@@ -591,10 +612,19 @@ impl MultiConverterApp {
                             }
                         });
                         ui.separator();
-                        if ui.button("Save Current Settings as Preset…").clicked() {
-                            self.dialogs.save_preset_open = true;
-                            ui.close_menu();
-                        }
+                        let can_save_preset = self.active_tab != ActiveTab::Edit;
+                        ui.add_enabled_ui(can_save_preset, |ui| {
+                            if ui
+                                .button("Save Current Settings as Preset…")
+                                .on_disabled_hover_text(
+                                    "Switch to the Video or Image tab to save a conversion preset",
+                                )
+                                .clicked()
+                            {
+                                self.dialogs.save_preset_open = true;
+                                ui.close_menu();
+                            }
+                        });
                         if !self.user_presets.is_empty() {
                             ui.separator();
                             let presets = self.user_presets.clone();
@@ -682,11 +712,17 @@ impl MultiConverterApp {
                         );
                         ui.add_space(10.0);
                         let (ocio_lbl, ocio_col) = if self.ocio_config.is_some() {
-                            ("OCIO Ready", ACCENT_GREEN_BRIGHT)
+                            (
+                                format!(
+                                    "{} ✓",
+                                    self.app_settings.tool_paths.resolved_ocio_profile().short_badge()
+                                ),
+                                ACCENT_GREEN_BRIGHT,
+                            )
                         } else {
-                            ("OCIO Missing", ACCENT_RED)
+                            ("OCIO Missing".to_string(), ACCENT_RED)
                         };
-                        pill_badge(ui, ocio_lbl, ocio_col, ocio_col.gamma_multiply(0.14));
+                        pill_badge(ui, &ocio_lbl, ocio_col, ocio_col.gamma_multiply(0.14));
                     });
                 });
             });
@@ -922,9 +958,15 @@ impl MultiConverterApp {
                             }
 
                             let is_exr = entry.ext_upper == ".EXR";
+                            let apply_to_multi = selected && self.selected_files.len() > 1;
+                            let menu_title = if apply_to_multi {
+                                format!("Input Colorspace ({} selected)", self.selected_files.len())
+                            } else {
+                                "Input Colorspace Override".to_string()
+                            };
                             row_resp.context_menu(|ui| {
                                 ui.label(
-                                    RichText::new("Input Colorspace Override")
+                                    RichText::new(menu_title)
                                         .strong()
                                         .size(11.5)
                                         .color(TEXT_HEADING),
@@ -937,6 +979,7 @@ impl MultiConverterApp {
                                 for cs in [
                                     "ACEScg",
                                     "ACES2065-1",
+                                    "ACEScct",
                                     "sRGB - Texture",
                                     "Linear Rec.709 (sRGB)",
                                     "sRGB - Display",
@@ -995,18 +1038,32 @@ impl MultiConverterApp {
                         }
 
                         if let Some((k, val)) = override_update {
-                            match val {
-                                Some(cs) => {
-                                    self.colorspace_overrides.insert(k, cs);
-                                }
-                                None => {
-                                    self.colorspace_overrides.remove(&k);
+                            let clicked_pb = PathBuf::from(&k);
+                            let targets: Vec<String> = if self.selected_files.len() > 1
+                                && self.selected_files.contains(&clicked_pb)
+                            {
+                                self.selected_files
+                                    .iter()
+                                    .map(|p| p.to_string_lossy().to_string())
+                                    .collect()
+                            } else {
+                                vec![k]
+                            };
+                            for tk in targets {
+                                match &val {
+                                    Some(cs) => {
+                                        self.colorspace_overrides.insert(tk, cs.clone());
+                                    }
+                                    None => {
+                                        self.colorspace_overrides.remove(&tk);
+                                    }
                                 }
                             }
                         }
                         if let Some((path_k, cur_cs)) = open_custom_cs {
                             self.dialogs.custom_cs_target_path = Some(path_k);
                             self.dialogs.custom_cs_draft = cur_cs;
+                            self.dialogs.custom_cs_filter.clear();
                             self.dialogs.custom_cs_open = true;
                         }
                         if let Some(exr_p) = inspect_exr {
@@ -1256,15 +1313,23 @@ impl MultiConverterApp {
             ui.add_space(6.0);
             let pct = self.job_queue.overall_progress() / 100.0;
             gradient_progress_bar(ui, pct, 6.0);
-        } else if let Some(banner) = &self.last_done_banner {
+        } else if let Some(banner) = self.last_done_banner.clone() {
             ui.add_space(4.0);
-            ui.vertical_centered(|ui| {
+            ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new(banner)
+                    RichText::new(&banner)
                         .strong()
                         .size(12.5)
                         .color(ACCENT_GREEN_BRIGHT),
                 );
+                if let Some(dir) = self.last_output_dir.clone() {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if tonal_button(ui, "Open Output Folder", Vec2::new(132.0, 24.0)).clicked()
+                        {
+                            let _ = open::that(&dir);
+                        }
+                    });
+                }
             });
         }
 
@@ -1294,6 +1359,21 @@ impl eframe::App for MultiConverterApp {
             );
             if counts.failed == 0 && counts.completed > 0 {
                 self.last_done_banner = Some(format!("✓ Done: {elapsed_str}"));
+                self.last_output_dir = self
+                    .job_queue
+                    .snapshots()
+                    .into_iter()
+                    .rev()
+                    .find(|j| j.status == JobStatus::Completed)
+                    .and_then(|j| j.output_path)
+                    .map(|p| {
+                        let pb = PathBuf::from(p);
+                        if pb.is_dir() {
+                            pb
+                        } else {
+                            pb.parent().map(PathBuf::from).unwrap_or(pb)
+                        }
+                    });
             } else if counts.failed > 0 {
                 let errs: Vec<(String, String)> = self
                     .job_queue
@@ -1491,7 +1571,30 @@ impl eframe::App for MultiConverterApp {
                                     .id_salt("image_panel_scroll")
                                     .auto_shrink([false, false])
                                     .show(ui, |ui| {
-                                        show_image_panel(ui, &mut self.image_settings);
+                                        if show_image_panel(
+                                            ui,
+                                            &mut self.image_settings,
+                                            self.ocio_config.as_ref(),
+                                        ) {
+                                            self.app_settings.tool_paths.ocio_profile =
+                                                self.image_settings.ocio_profile;
+                                            self.app_settings.tool_paths.use_custom_ocio =
+                                                self.image_settings.ocio_profile
+                                                    == OcioProfile::Custom;
+                                            self.app_settings.tool_paths.ocio_config_path =
+                                                self.image_settings.ocio_config_path.clone();
+                                            self.video_settings.ocio_profile =
+                                                self.image_settings.ocio_profile;
+                                            self.video_settings.ocio_config_path =
+                                                self.image_settings.ocio_config_path.clone();
+                                            let _ = self.app_settings.save();
+                                            self.reload_ocio();
+                                            self.dialogs.refresh_tool_statuses(&self.app_settings);
+                                            self.status_message = format!(
+                                                "Switched OCIO config to {}",
+                                                self.image_settings.ocio_profile.label()
+                                            );
+                                        }
                                     });
                             });
                     }
@@ -1535,8 +1638,26 @@ impl eframe::App for MultiConverterApp {
         if let Some((path_k, cs)) =
             show_custom_colorspace_dialog(ctx, &mut self.dialogs, self.ocio_config.as_ref())
         {
-            self.colorspace_overrides.insert(path_k, cs.clone());
-            self.status_message = format!("Set custom colorspace override: {cs}");
+            let target_pb = PathBuf::from(&path_k);
+            let targets: Vec<String> = if self.selected_files.len() > 1
+                && self.selected_files.contains(&target_pb)
+            {
+                self.selected_files
+                    .iter()
+                    .map(|p| p.to_string_lossy().to_string())
+                    .collect()
+            } else {
+                vec![path_k]
+            };
+            let n = targets.len();
+            for tk in targets {
+                self.colorspace_overrides.insert(tk, cs.clone());
+            }
+            self.status_message = if n > 1 {
+                format!("Set custom colorspace override ({n} files): {cs}")
+            } else {
+                format!("Set custom colorspace override: {cs}")
+            };
         }
 
         if self.dialogs.save_preset_open {

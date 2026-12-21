@@ -2,6 +2,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread;
+use std::time::{Duration, Instant};
 
 use egui::{
     Color32, ColorImage, ComboBox, CornerRadius, DragValue, FontId, Pos2, Rect,
@@ -51,17 +52,17 @@ const AUDIO_CHANNELS: &[&str] = &["Original", "2 (Stereo)", "1 (Mono)", "6 (5.1)
 const SEQ_COLORSPACES: &[&str] = &[
     "ACEScg",
     "ACES2065-1",
+    "ACEScct",
     "Linear Rec.709 (sRGB)",
     "sRGB - Display",
     "Raw (No Conversion)",
 ];
-const PREVIEW_DISPLAYS: &[&str] = &[
+const FALLBACK_PREVIEW_DISPLAYS: &[&str] = &[
     "Raw (No Conversion)",
     "sRGB - Display",
     "Rec.1886 Rec.709 - Display",
-    "Rec.1886 Rec.2020 - Display",
+    "Display P3 - Display",
     "Rec.2100-PQ - Display",
-    "Rec.2100-HLG - Display",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,6 +77,7 @@ enum RangeDrag {
 struct AsyncClipData {
     info: Option<MediaInfo>,
     thumbs: Vec<(u32, u32, Vec<u8>)>,
+    thumbs_done: bool,
     waveform: Vec<f32>,
     latest_frame: Option<(u64, u32, u32, Vec<u8>)>,
 }
@@ -88,9 +90,11 @@ pub struct VideoClipPreviewState {
     frame_tex: Option<TextureHandle>,
     frame_gen_loaded: u64,
     thumb_textures: Vec<TextureHandle>,
+    thumbs_done: bool,
     waveform: Vec<f32>,
     shared: Arc<Mutex<AsyncClipData>>,
     frame_req_gen: Arc<AtomicU64>,
+    last_frame_req: Option<Instant>,
     drag: RangeDrag,
     drag_anchor_t: f64,
     drag_orig_in: f64,
@@ -108,14 +112,17 @@ impl Default for VideoClipPreviewState {
             frame_tex: None,
             frame_gen_loaded: 0,
             thumb_textures: Vec::new(),
+            thumbs_done: false,
             waveform: Vec::new(),
             shared: Arc::new(Mutex::new(AsyncClipData {
                 info: None,
                 thumbs: Vec::new(),
+                thumbs_done: false,
                 waveform: Vec::new(),
                 latest_frame: None,
             })),
             frame_req_gen: Arc::new(AtomicU64::new(0)),
+            last_frame_req: None,
             drag: RangeDrag::None,
             drag_anchor_t: 0.0,
             drag_orig_in: 0.0,
@@ -136,12 +143,15 @@ impl VideoClipPreviewState {
         self.frame_tex = None;
         self.frame_gen_loaded = 0;
         self.thumb_textures.clear();
+        self.thumbs_done = false;
         self.waveform.clear();
+        self.last_frame_req = None;
         self.applied_initial_bounds = false;
         {
             let mut guard = self.shared.lock();
             guard.info = None;
             guard.thumbs.clear();
+            guard.thumbs_done = false;
             guard.waveform.clear();
             guard.latest_frame = None;
         }
@@ -172,13 +182,22 @@ impl VideoClipPreviewState {
             let mut g = shared.lock();
             g.thumbs = raw_thumbs.into_iter().map(|b| (96, 54, b)).collect();
             g.waveform = wave;
+            g.thumbs_done = true;
         });
     }
 
-    fn request_frame(&mut self, ffmpeg: &str, time_secs: f64) {
+    fn request_frame(&mut self, ffmpeg: &str, time_secs: f64, force: bool) {
+        if !force {
+            if let Some(last) = self.last_frame_req {
+                if last.elapsed() < Duration::from_millis(75) {
+                    return;
+                }
+            }
+        }
         let Some(path) = self.loaded_path.clone() else {
             return;
         };
+        self.last_frame_req = Some(Instant::now());
         let ff = ffmpeg.to_string();
         let shared = self.shared.clone();
         let gen_ctr = self.frame_req_gen.clone();
@@ -208,6 +227,8 @@ impl VideoClipPreviewState {
                     settings.sequence_end_time = info.duration;
                     let fps = if info.fps > 0.0 { info.fps } else { 24.0 };
                     let total_frames = (info.duration * fps).round().max(1.0) as u32;
+                    settings.range_start_frame = 1;
+                    settings.range_end_frame = total_frames;
                     settings.sequence_end_frame =
                         settings.sequence_start_frame.saturating_add(total_frames - 1);
                 }
@@ -224,6 +245,9 @@ impl VideoClipPreviewState {
                 );
                 self.thumb_textures.push(tex);
             }
+        }
+        if g.thumbs_done {
+            self.thumbs_done = true;
         }
         if self.waveform.is_empty() && !g.waveform.is_empty() {
             self.waveform = std::mem::take(&mut g.waveform);
@@ -302,8 +326,8 @@ pub fn show_video_panel(
 
     preview.ensure_loaded(first_video_path, &s.ffmpeg_path, &s.ffprobe_path);
     preview.poll_async(ctx, s, ocio);
-    if first_video_path.is_some() && (preview.info.is_none() || preview.thumb_textures.is_empty()) {
-        ctx.request_repaint_after(std::time::Duration::from_millis(120));
+    if first_video_path.is_some() && (preview.info.is_none() || !preview.thumbs_done) {
+        ctx.request_repaint_after(Duration::from_millis(120));
     }
 
     // 1. Output Format Card
@@ -396,9 +420,37 @@ pub fn show_video_panel(
         |ui| {
             // Live video frame preview + OCIO Preview Display selector
             if first_video_path.is_some() {
+                let preview_displays: Vec<String> = {
+                    let mut list = vec!["Raw (No Conversion)".to_string()];
+                    if let Some(cfg) = ocio {
+                        let ds = cfg.displays();
+                        if !ds.is_empty() {
+                            list.extend(ds);
+                        } else {
+                            list.extend(
+                                FALLBACK_PREVIEW_DISPLAYS
+                                    .iter()
+                                    .skip(1)
+                                    .map(|d| (*d).to_string()),
+                            );
+                        }
+                    } else {
+                        list.extend(
+                            FALLBACK_PREVIEW_DISPLAYS
+                                .iter()
+                                .skip(1)
+                                .map(|d| (*d).to_string()),
+                        );
+                    }
+                    list
+                };
+                if !preview_displays.iter().any(|d| d == &preview.preview_display) {
+                    preview.preview_display = "Raw (No Conversion)".into();
+                }
+
                 ui.horizontal(|ui| {
-                    let preview_w = 248.0_f32.min(ui.available_width() * 0.52);
-                    let preview_h = 140.0;
+                    let preview_w = 248.0_f32.min(ui.available_width() * 0.52).max(120.0);
+                    let preview_h = (preview_w * 9.0 / 16.0).round().clamp(84.0, 140.0);
                     let (prect, _) =
                         ui.allocate_exact_size(Vec2::new(preview_w, preview_h), Sense::hover());
                     ui.painter().rect_filled(
@@ -437,12 +489,12 @@ pub fn show_video_panel(
                             .selected_text(&preview.preview_display)
                             .width(ui.available_width().min(220.0))
                             .show_ui(ui, |ui| {
-                                for &d in PREVIEW_DISPLAYS {
-                                    ui.selectable_value(&mut preview.preview_display, d.into(), d);
+                                for d in &preview_displays {
+                                    ui.selectable_value(&mut preview.preview_display, d.clone(), d);
                                 }
                             });
                         if preview.preview_display != prev_disp {
-                            preview.request_frame(&s.ffmpeg_path, preview.playhead_secs);
+                            preview.request_frame(&s.ffmpeg_path, preview.playhead_secs, true);
                         }
 
                         ui.add_space(6.0);
@@ -459,15 +511,14 @@ pub fn show_video_panel(
                                 s.sequence_end_time.clamp(0.0, dur),
                             ),
                             SequenceRangeMode::FrameRange => {
-                                let count = s
-                                    .sequence_end_frame
-                                    .saturating_sub(s.sequence_start_frame)
-                                    .saturating_add(1) as f64;
-                                (0.0, (count / fps).min(dur))
+                                let start_f = s.range_start_frame.max(1);
+                                let end_f = s.range_end_frame.max(start_f);
+                                let start_t = ((start_f - 1) as f64 / fps).min(dur);
+                                let end_t = (end_f as f64 / fps).min(dur);
+                                (start_t, end_t)
                             }
                         };
-                        let ph_frame = s.sequence_start_frame as u64
-                            + ((preview.playhead_secs - in_t).max(0.0) * fps).round() as u64;
+                        let ph_frame = 1u64 + (preview.playhead_secs.max(0.0) * fps).round() as u64;
                         ui.label(
                             RichText::new(format!(
                                 "In: {:.2}s   Out: {:.2}s\nSpan: {:.2}s   Playhead: {:.2}s (f{})",
@@ -522,7 +573,7 @@ pub fn show_video_panel(
                                 s.sequence_end_time = (s.sequence_start_time + 0.1).min(max_dur);
                             }
                             preview.playhead_secs = s.sequence_start_time;
-                            preview.request_frame(&s.ffmpeg_path, preview.playhead_secs);
+                            preview.request_frame(&s.ffmpeg_path, preview.playhead_secs, false);
                         }
                         ui.label(RichText::new("→").color(TEXT_MUTED));
                         if ui
@@ -535,37 +586,51 @@ pub fn show_video_panel(
                             .changed()
                         {
                             preview.playhead_secs = s.sequence_end_time;
-                            preview.request_frame(&s.ffmpeg_path, preview.playhead_secs);
+                            preview.request_frame(&s.ffmpeg_path, preview.playhead_secs, false);
                         }
                     });
                 }
                 SequenceRangeMode::FrameRange => {
-                    form_row(ui, "Start / End Frame", |ui, _w| {
-                        ui.add(DragValue::new(&mut s.sequence_start_frame).range(1..=1_000_000));
+                    let fps = preview
+                        .info
+                        .as_ref()
+                        .map(|i| if i.fps > 0.0 { i.fps } else { 24.0 })
+                        .unwrap_or(24.0);
+                    let max_f = preview
+                        .info
+                        .as_ref()
+                        .map(|i| (i.duration * fps).round().max(1.0) as u32)
+                        .unwrap_or(1_000_000);
+                    form_row(ui, "Clip Frames", |ui, _w| {
+                        if ui
+                            .add(DragValue::new(&mut s.range_start_frame).range(1..=max_f))
+                            .changed()
+                        {
+                            if s.range_end_frame < s.range_start_frame {
+                                s.range_end_frame = s.range_start_frame;
+                            }
+                            preview.playhead_secs = (s.range_start_frame.saturating_sub(1)) as f64 / fps;
+                            preview.request_frame(&s.ffmpeg_path, preview.playhead_secs, false);
+                        }
                         ui.label(RichText::new("→").color(TEXT_MUTED));
-                        ui.add(DragValue::new(&mut s.sequence_end_frame).range(1..=1_000_000));
+                        if ui
+                            .add(DragValue::new(&mut s.range_end_frame).range(1..=max_f))
+                            .changed()
+                        {
+                            if s.range_end_frame < s.range_start_frame {
+                                s.range_start_frame = s.range_end_frame;
+                            }
+                            preview.playhead_secs = (s.range_end_frame.saturating_sub(1)) as f64 / fps;
+                            preview.request_frame(&s.ffmpeg_path, preview.playhead_secs, false);
+                        }
+                        ui.label(
+                            RichText::new(format!("(1-based · max {max_f})"))
+                                .size(10.5)
+                                .color(TEXT_HINT),
+                        );
                     });
                 }
-                SequenceRangeMode::FullClip => {
-                    if is_seq {
-                        form_row(ui, "Start Frame #", |ui, _w| {
-                            ui.add(
-                                DragValue::new(&mut s.sequence_start_frame).range(1..=1_000_000),
-                            );
-                            if let Some(info) = &preview.info {
-                                let fps = if info.fps > 0.0 { info.fps } else { 24.0 };
-                                let end_f = s.sequence_start_frame
-                                    + (info.duration * fps).round().max(1.0) as u32
-                                    - 1;
-                                ui.label(
-                                    RichText::new(format!("→ {end_f} (auto)"))
-                                        .size(11.0)
-                                        .color(TEXT_MUTED),
-                                );
-                            }
-                        });
-                    }
-                }
+                SequenceRangeMode::FullClip => {}
             }
         },
     );
@@ -795,7 +860,39 @@ pub fn show_video_panel(
                             }
                         });
                 });
+
+                if matches!(
+                    s.sequence_exr_compression,
+                    ExrCompression::Dwaa | ExrCompression::Dwab
+                ) {
+                    form_row(ui, "DWA Level", |ui, w| {
+                        ui.spacing_mut().slider_width = (w - 200.0).max(120.0);
+                        ui.add(
+                            egui::Slider::new(&mut s.sequence_exr_dwa_level, 10.0..=200.0)
+                                .fixed_decimals(0),
+                        );
+                        ui.label(
+                            RichText::new("(45 = visually lossless)")
+                                .size(10.5)
+                                .color(TEXT_HINT),
+                        );
+                    });
+                }
             }
+
+            form_row(ui, "Output Start #", |ui, _w| {
+                ui.add(DragValue::new(&mut s.sequence_start_frame).range(0..=1_000_000));
+                if let Some(info) = &preview.info {
+                    let fps = if info.fps > 0.0 { info.fps } else { 24.0 };
+                    let total_f = (info.duration * fps).round().max(1.0) as u32;
+                    let end_f = s.sequence_start_frame.saturating_add(total_f.saturating_sub(1));
+                    ui.label(
+                        RichText::new(format!("→ {end_f} (numbering)"))
+                            .size(10.5)
+                            .color(TEXT_MUTED),
+                    );
+                }
+            });
 
             form_row(ui, "Frame Padding", |ui, w| {
                 ComboBox::from_id_salt("vid_seq_pad")
@@ -839,20 +936,19 @@ pub fn show_video_panel(
         });
 
         section_card(ui, "Quick Presets", ACCENT_PURPLE, |ui| {
-            ui.horizontal(|ui| {
-                if tonal_button(ui, "MOV → EXR (ACEScg DWAA)", Vec2::new(178.0, 28.0)).clicked() {
+            ui.horizontal_wrapped(|ui| {
+                if tonal_button(ui, "Video → EXR (ACEScg DWAA)", Vec2::new(192.0, 28.0)).clicked() {
                     s.output_mode = VideoOutputMode::ImageSequence;
                     s.sequence_format = ImageFormat::Exr;
                     s.sequence_exr_compression = ExrCompression::Dwaa;
                     s.sequence_colorspace = "ACEScg".into();
                     s.suffix = "_acescg".into();
                 }
-                if tonal_button(ui, "MP4 → EXR (ACEScg DWAA)", Vec2::new(178.0, 28.0)).clicked() {
+                if tonal_button(ui, "Video → PNG Sequence", Vec2::new(166.0, 28.0)).clicked() {
                     s.output_mode = VideoOutputMode::ImageSequence;
-                    s.sequence_format = ImageFormat::Exr;
-                    s.sequence_exr_compression = ExrCompression::Dwaa;
-                    s.sequence_colorspace = "ACEScg".into();
-                    s.suffix = "_acescg".into();
+                    s.sequence_format = ImageFormat::Png;
+                    s.sequence_colorspace = "sRGB - Display".into();
+                    s.suffix = "_frames".into();
                 }
             });
         });
@@ -935,12 +1031,25 @@ fn draw_clip_range_scrubber(
     let t_to_x = |t: f64| rect.min.x + ((t / dur).clamp(0.0, 1.0) as f32) * rect.width();
     let x_to_t = |x: f32| (((x - rect.min.x) / rect.width().max(1.0)).clamp(0.0, 1.0) as f64) * dur;
 
-    let (in_t, out_t) = if s.sequence_range_mode == SequenceRangeMode::FullClip {
-        (0.0, dur)
-    } else {
-        let i = s.sequence_start_time.clamp(0.0, dur);
-        let o = s.sequence_end_time.clamp(i + 0.05, dur);
-        (i, o)
+    let fps = preview
+        .info
+        .as_ref()
+        .map(|i| if i.fps > 0.0 { i.fps } else { 24.0 })
+        .unwrap_or(24.0);
+    let (in_t, out_t) = match s.sequence_range_mode {
+        SequenceRangeMode::FullClip => (0.0, dur),
+        SequenceRangeMode::TimeRange => {
+            let i = s.sequence_start_time.clamp(0.0, dur);
+            let o = s.sequence_end_time.clamp((i + 0.05).min(dur), dur);
+            (i, o)
+        }
+        SequenceRangeMode::FrameRange => {
+            let sf = s.range_start_frame.max(1);
+            let ef = s.range_end_frame.max(sf);
+            let i = ((sf - 1) as f64 / fps).clamp(0.0, dur);
+            let o = (ef as f64 / fps).clamp((i + 0.05).min(dur), dur);
+            (i, o)
+        }
     };
     let in_x = t_to_x(in_t);
     let out_x = t_to_x(out_t);
@@ -1011,7 +1120,7 @@ fn draw_clip_range_scrubber(
             } else if resp.clicked() {
                 preview.drag = RangeDrag::Playhead;
                 preview.playhead_secs = t_now;
-                preview.request_frame(&s.ffmpeg_path, t_now);
+                preview.request_frame(&s.ffmpeg_path, t_now, true);
             } else if pos.x > in_x + 10.0 && pos.x < out_x - 10.0 && pos.y > rect.min.y + 14.0 {
                 preview.drag = RangeDrag::Span;
             } else {
@@ -1026,7 +1135,7 @@ fn draw_clip_range_scrubber(
                     s.sequence_start_time = new_in;
                     s.sequence_end_time = out_t;
                     preview.playhead_secs = new_in;
-                    preview.request_frame(&s.ffmpeg_path, new_in);
+                    preview.request_frame(&s.ffmpeg_path, new_in, false);
                 }
                 RangeDrag::OutHandle => {
                     s.sequence_range_mode = SequenceRangeMode::TimeRange;
@@ -1034,7 +1143,7 @@ fn draw_clip_range_scrubber(
                     s.sequence_start_time = in_t;
                     s.sequence_end_time = new_out;
                     preview.playhead_secs = new_out;
-                    preview.request_frame(&s.ffmpeg_path, new_out);
+                    preview.request_frame(&s.ffmpeg_path, new_out, false);
                 }
                 RangeDrag::Span => {
                     s.sequence_range_mode = SequenceRangeMode::TimeRange;
@@ -1044,17 +1153,20 @@ fn draw_clip_range_scrubber(
                     s.sequence_start_time = new_in;
                     s.sequence_end_time = (new_in + span).min(dur);
                     preview.playhead_secs = new_in;
-                    preview.request_frame(&s.ffmpeg_path, new_in);
+                    preview.request_frame(&s.ffmpeg_path, new_in, false);
                 }
                 RangeDrag::Playhead => {
                     preview.playhead_secs = t_now;
-                    preview.request_frame(&s.ffmpeg_path, t_now);
+                    preview.request_frame(&s.ffmpeg_path, t_now, false);
                 }
                 RangeDrag::None => {}
             }
         }
     }
     if resp.drag_stopped() {
+        if preview.drag != RangeDrag::None {
+            preview.request_frame(&s.ffmpeg_path, preview.playhead_secs, true);
+        }
         preview.drag = RangeDrag::None;
     }
 

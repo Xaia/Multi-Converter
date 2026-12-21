@@ -16,6 +16,31 @@ pub enum OcioError {
     Native(String),
 }
 
+/// Official OpenColorIO 2.5 built-in ACES 2.0 CG config URI (v4.0.0).
+pub const ACES_2_0_CG_URI: &str = "ocio://cg-config-v4.0.0_aces-v2.0_ocio-v2.5";
+/// Official OpenColorIO 2.5 built-in ACES 2.0 Studio config URI (v4.0.0, includes camera log spaces).
+pub const ACES_2_0_STUDIO_URI: &str = "ocio://studio-config-v4.0.0_aces-v2.0_ocio-v2.5";
+/// Official OpenColorIO built-in ACES 1.3 CG config URI (v2.2.0).
+pub const ACES_1_3_CG_URI: &str = "ocio://cg-config-v2.2.0_aces-v1.3_ocio-v2.4";
+
+#[derive(Debug, Clone)]
+pub struct BuiltinOcioConfig {
+    pub name: String,
+    pub ui_name: String,
+    pub is_recommended: bool,
+}
+
+pub fn builtin_ocio_configs() -> Vec<BuiltinOcioConfig> {
+    ffi::ocio_builtin_configs()
+        .into_iter()
+        .map(|b| BuiltinOcioConfig {
+            name: b.name,
+            ui_name: b.ui_name,
+            is_recommended: b.is_recommended,
+        })
+        .collect()
+}
+
 pub const UI_COLORSPACES: &[&str] = &[
     "sRGB - Texture",
     "Linear Rec.709 (sRGB)",
@@ -25,11 +50,14 @@ pub const UI_COLORSPACES: &[&str] = &[
     "Rec.2100-HLG - Display",
     "Rec.2100-PQ - Display",
     "ST2084-P3-D65 - Display",
+    "Display P3 - Display",
+    "Gamma 2.2 Rec.709 - Display",
     "P3-D60 - Display",
     "P3-D65 - Display",
     "P3-DCI - Display",
     "ACEScg",
     "ACES2065-1",
+    "ACEScct",
     "Raw",
 ];
 
@@ -37,9 +65,13 @@ fn ocio_alias_to_ui(key: &str) -> Option<&'static str> {
     match key {
         "lin_ap1_scene" | "lin_ap1" | "acescg" => Some("ACEScg"),
         "aces2065_1" => Some("ACES2065-1"),
-        "srgb_texture" | "srgb_tex" => Some("sRGB - Texture"),
-        "lin_srgb" => Some("Linear Rec.709 (sRGB)"),
-        "srgb_display" | "srgb-display" | "srgb_rec709_scene" => Some("sRGB - Display"),
+        "acescct" | "acescct_ap1" => Some("ACEScct"),
+        "srgb_texture" | "srgb_tex" | "srgb_tx" | "srgb_rec709_scene"
+        | "srgb_encoded_rec709_srgb" => Some("sRGB - Texture"),
+        "lin_srgb" | "lin_rec709_scene" | "lin_rec709_srgb" => Some("Linear Rec.709 (sRGB)"),
+        "srgb_display" | "srgb-display" | "srgb_rec709_display" => Some("sRGB - Display"),
+        "g22_rec709_display" => Some("Gamma 2.2 Rec.709 - Display"),
+        "displayp3_display" | "srgb_p3d65_display" => Some("Display P3 - Display"),
         "rec1886_rec709_display" => Some("Rec.1886 Rec.709 - Display"),
         "rec1886_rec2020_display" => Some("Rec.1886 Rec.2020 - Display"),
         "rec2100_hlg_display" => Some("Rec.2100-HLG - Display"),
@@ -48,16 +80,30 @@ fn ocio_alias_to_ui(key: &str) -> Option<&'static str> {
         "p3_d60_display" => Some("P3-D60 - Display"),
         "p3_d65_display" => Some("P3-D65 - Display"),
         "p3_dci_display" => Some("P3-DCI - Display"),
-        "raw" => Some("Raw"),
+        "raw" | "data" => Some("Raw"),
         _ => None,
     }
 }
 
 fn ocio_candidates_for_ui(name: &str) -> &'static [&'static str] {
     match name {
-        "sRGB - Texture" => &["Utility - sRGB - Texture", "srgb_texture"],
-        "Linear Rec.709 (sRGB)" => &["Utility - Linear - sRGB", "Utility - Linear - Rec.709", "lin_srgb"],
-        "sRGB - Display" => &["sRGB - Display", "Output - sRGB", "Output - Rec.709"],
+        "sRGB - Texture" => &[
+            "sRGB Encoded Rec.709 (sRGB)",
+            "sRGB - Texture",
+            "Utility - sRGB - Texture",
+            "srgb_texture",
+            "srgb_rec709_scene",
+        ],
+        "Linear Rec.709 (sRGB)" => &[
+            "Linear Rec.709 (sRGB)",
+            "Utility - Linear - sRGB",
+            "Utility - Linear - Rec.709",
+            "lin_srgb",
+            "lin_rec709_scene",
+        ],
+        "sRGB - Display" => &["sRGB - Display", "srgb_rec709_display", "Output - sRGB", "Output - Rec.709"],
+        "Gamma 2.2 Rec.709 - Display" => &["Gamma 2.2 Rec.709 - Display", "g22_rec709_display"],
+        "Display P3 - Display" => &["Display P3 - Display", "displayp3_display", "P3-D65 - Display"],
         "Rec.1886 Rec.709 - Display" => &["Rec.1886 Rec.709 - Display", "Output - Rec.709"],
         "Rec.1886 Rec.2020 - Display" => &["Rec.1886 Rec.2020 - Display", "Output - Rec.2020"],
         "Rec.2100-HLG - Display" => &["Rec.2100-HLG - Display", "Output - Rec.2100 HLG", "Output - Rec.2100-HLG"],
@@ -68,6 +114,7 @@ fn ocio_candidates_for_ui(name: &str) -> &'static [&'static str] {
         "P3-DCI - Display" => &["P3-DCI - Display", "Output - P3-DCI", "Output - DCI-P3"],
         "ACEScg" => &["ACEScg", "ACES - ACEScg", "lin_ap1_scene"],
         "ACES2065-1" => &["ACES2065-1", "ACES - ACES2065-1"],
+        "ACEScct" => &["ACEScct", "ACES - ACEScct"],
         "Raw" => &["Raw", "Utility - Raw"],
         _ => &[],
     }
@@ -131,6 +178,7 @@ pub fn find_bundled_ocio_config() -> Option<PathBuf> {
 pub struct OcioConfig {
     handle: Arc<UniquePtr<ffi::OcioConfigHandle>>,
     path: Option<PathBuf>,
+    source_spec: String,
 }
 
 #[derive(Clone)]
@@ -147,27 +195,62 @@ pub struct BakedLut3D {
 
 impl OcioConfig {
     pub fn from_file(path: &Path) -> Result<Self, OcioError> {
+        let p_str = path.to_string_lossy();
+        if p_str.starts_with("ocio://") {
+            return Self::from_builtin(&p_str);
+        }
         if !path.is_file() {
             return Err(OcioError::ConfigNotFound(path.display().to_string()));
         }
-        let p_str = path.to_string_lossy();
         let handle = ffi::ocio_config_from_file(&p_str)
             .map_err(|e| OcioError::Native(e.what().to_string()))?;
         Ok(Self {
             handle: Arc::new(handle),
             path: Some(path.to_path_buf()),
+            source_spec: p_str.to_string(),
         })
+    }
+
+    pub fn from_builtin(uri_or_name: &str) -> Result<Self, OcioError> {
+        let handle = ffi::ocio_config_from_builtin(uri_or_name)
+            .map_err(|e| OcioError::Native(e.what().to_string()))?;
+        Ok(Self {
+            handle: Arc::new(handle),
+            path: None,
+            source_spec: uri_or_name.to_string(),
+        })
+    }
+
+    pub fn from_spec(spec: &str) -> Result<Self, OcioError> {
+        let trimmed = spec.trim();
+        if trimmed.starts_with("ocio://") {
+            Self::from_builtin(trimmed)
+        } else {
+            Self::from_file(Path::new(trimmed))
+        }
+    }
+
+    pub fn aces_2_0_cg() -> Result<Self, OcioError> {
+        Self::from_builtin(ACES_2_0_CG_URI)
+    }
+
+    pub fn aces_2_0_studio() -> Result<Self, OcioError> {
+        Self::from_builtin(ACES_2_0_STUDIO_URI)
     }
 
     pub fn bundled_default() -> Result<Self, OcioError> {
         if let Some(path) = find_bundled_ocio_config() {
             return Self::from_file(&path);
         }
+        if let Ok(cfg) = Self::from_builtin(ACES_1_3_CG_URI) {
+            return Ok(cfg);
+        }
         let handle = ffi::ocio_config_from_env()
             .map_err(|e| OcioError::Native(e.what().to_string()))?;
         Ok(Self {
             handle: Arc::new(handle),
             path: None,
+            source_spec: "env".to_string(),
         })
     }
 
@@ -175,12 +258,32 @@ impl OcioConfig {
         self.path.as_deref()
     }
 
+    pub fn source_spec(&self) -> &str {
+        &self.source_spec
+    }
+
+    pub fn name(&self) -> String {
+        ffi::ocio_config_name(&self.handle)
+    }
+
     pub fn colorspace_names(&self) -> Vec<String> {
         ffi::ocio_config_colorspaces(&self.handle)
     }
 
+    pub fn scene_colorspace_names(&self) -> Vec<String> {
+        ffi::ocio_config_scene_colorspaces(&self.handle)
+    }
+
+    pub fn all_colorspace_names(&self) -> Vec<String> {
+        ffi::ocio_config_all_colorspaces(&self.handle)
+    }
+
     pub fn displays(&self) -> Vec<String> {
         ffi::ocio_config_displays(&self.handle)
+    }
+
+    pub fn views(&self, display: &str) -> Vec<String> {
+        ffi::ocio_config_views(&self.handle, display)
     }
 
     pub fn default_view(&self, display: &str) -> String {
@@ -219,7 +322,7 @@ impl OcioConfig {
             }
         }
 
-        let all_names = self.colorspace_names();
+        let all_names = self.all_colorspace_names();
         for cs_name in &all_names {
             for alias in ffi::ocio_config_aliases(&self.handle, cs_name) {
                 if alias.trim().eq_ignore_ascii_case(&alias_key) {
@@ -238,6 +341,15 @@ impl OcioConfig {
     }
 
     pub fn processor(&self, input_cs: &str, output_cs: &str) -> Result<CpuProcessor, OcioError> {
+        self.processor_with_view(input_cs, output_cs, "")
+    }
+
+    pub fn processor_with_view(
+        &self,
+        input_cs: &str,
+        output_cs: &str,
+        view: &str,
+    ) -> Result<CpuProcessor, OcioError> {
         let resolved_in = self.resolve_colorspace(input_cs).ok_or_else(|| {
             OcioError::ColorspaceNotFound {
                 input: input_cs.to_string(),
@@ -251,8 +363,13 @@ impl OcioConfig {
             }
         })?;
 
-        let handle = ffi::ocio_create_processor(&self.handle, &resolved_in, &resolved_out)
-            .map_err(|e| OcioError::Native(e.what().to_string()))?;
+        let handle = ffi::ocio_create_processor_with_view(
+            &self.handle,
+            &resolved_in,
+            &resolved_out,
+            view.trim(),
+        )
+        .map_err(|e| OcioError::Native(e.what().to_string()))?;
         Ok(CpuProcessor {
             handle: Arc::new(handle),
         })
@@ -304,6 +421,19 @@ impl CpuProcessor {
 
     pub fn apply_interleaved(&self, pixels: &mut [f32], channels: u32) -> Result<(), OcioError> {
         match channels {
+            1 => {
+                let mut rgb = Vec::with_capacity(pixels.len() * 3);
+                for &v in pixels.iter() {
+                    rgb.push(v);
+                    rgb.push(v);
+                    rgb.push(v);
+                }
+                self.apply_rgb_f32(&mut rgb)?;
+                for (dst, chunk) in pixels.iter_mut().zip(rgb.chunks_exact(3)) {
+                    *dst = 0.2126 * chunk[0] + 0.7152 * chunk[1] + 0.0722 * chunk[2];
+                }
+                Ok(())
+            }
             3 => self.apply_rgb_f32(pixels),
             4 => self.apply_rgba_f32(pixels),
             c if c > 4 => {

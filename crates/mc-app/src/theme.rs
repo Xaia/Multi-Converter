@@ -165,7 +165,7 @@ pub fn section_card_header(
             ui.horizontal(|ui| {
                 let (bar_rect, _) =
                     ui.allocate_exact_size(egui::vec2(3.5, 16.0), Sense::hover());
-                ui.painter().rect_filled(bar_rect, 2.0, accent);
+                ui.painter().rect_filled(bar_rect, CornerRadius::same(2), accent);
                 ui.add_space(4.0);
                 ui.label(
                     RichText::new(title)
@@ -321,9 +321,7 @@ pub fn gradient_progress_bar(ui: &mut Ui, fraction: f32, height: f32) {
             let b = (ACCENT_BLUE.b() as f32 * (1.0 - t) + ACCENT_GREEN.b() as f32 * t) as u8;
             let x0 = rect.min.x + i as f32 * seg_w;
             let x1 = (x0 + seg_w + 0.8).min(rect.min.x + fill_w);
-            let cr = if i == 0 && i == steps - 1 {
-                CornerRadius::same(rad)
-            } else if i == 0 {
+            let cr = if i == 0 {
                 CornerRadius {
                     nw: rad,
                     sw: rad,

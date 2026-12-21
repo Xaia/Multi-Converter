@@ -1,10 +1,11 @@
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use egui::{ComboBox, CornerRadius, Frame, Margin, RichText, Stroke, Ui, Vec2};
 use mc_core::preflight::PreflightReport;
 use mc_core::process_utils::check_tool_version;
 use mc_core::settings::{
-    AppSettings, CollisionPolicy, ColorDetectionSettings, MetadataPolicy, SequenceGapPolicy,
+    AppSettings, CollisionPolicy, ColorDetectionSettings, MetadataPolicy, OcioProfile,
+    SequenceGapPolicy,
 };
 use mc_native::{
     find_bundled_ocio_config, ocio_version, openexr_version, read_exr_header, ExrHeader, OcioConfig,
@@ -19,6 +20,7 @@ use crate::theme::{
 #[derive(Default)]
 pub struct DialogStates {
     pub settings_open: bool,
+    pub settings_draft: Option<AppSettings>,
     pub diagnostics_open: bool,
     pub about_open: bool,
     pub save_preset_open: bool,
@@ -40,6 +42,7 @@ pub struct DialogStates {
     pub custom_cs_open: bool,
     pub custom_cs_target_path: Option<String>,
     pub custom_cs_draft: String,
+    pub custom_cs_filter: String,
 
     // EXR header inspector modal
     pub exr_inspect_open: bool,
@@ -63,30 +66,25 @@ impl DialogStates {
 }
 
 pub fn validate_ocio_config(settings: &AppSettings) -> Result<String, String> {
-    if settings.tool_paths.use_custom_ocio {
-        let raw = settings.tool_paths.ocio_config_path.trim();
-        if raw.is_empty() {
-            return Err("Custom OCIO enabled but path is empty".into());
+    let profile = settings.tool_paths.resolved_ocio_profile();
+    match profile.load_config(&settings.tool_paths.ocio_config_path) {
+        Ok(cfg) => {
+            let name = cfg.name();
+            let spaces = cfg.all_colorspace_names().len();
+            let displays = cfg.displays().len();
+            if name.is_empty() {
+                Ok(format!(
+                    "{} ({spaces} spaces, {displays} displays)",
+                    profile.label()
+                ))
+            } else {
+                Ok(format!(
+                    "{} · {name} ({spaces} spaces, {displays} displays)",
+                    profile.label()
+                ))
+            }
         }
-        let p = Path::new(raw);
-        if !p.is_file() {
-            return Err(format!("File not found: {}", p.display()));
-        }
-        match OcioConfig::from_file(p) {
-            Ok(cfg) => Ok(format!(
-                "Custom config loaded ({} colorspaces)",
-                cfg.colorspace_names().len()
-            )),
-            Err(e) => Err(format!("Invalid OCIO config: {e}")),
-        }
-    } else {
-        match OcioConfig::bundled_default() {
-            Ok(cfg) => Ok(format!(
-                "Bundled ACES 1.3 ({} colorspaces)",
-                cfg.colorspace_names().len()
-            )),
-            Err(e) => Err(format!("Bundled OCIO missing: {e}")),
-        }
+        Err(e) => Err(e.to_string()),
     }
 }
 
@@ -97,20 +95,29 @@ pub fn show_settings_dialog(
 ) -> bool {
     let mut saved = false;
     if !dialogs.settings_open {
+        dialogs.settings_draft = None;
         return false;
     }
 
-    if dialogs.ffmpeg_status.is_none() {
-        dialogs.refresh_tool_statuses(settings);
+    if dialogs.settings_draft.is_none() {
+        let mut draft = settings.clone();
+        draft.tool_paths.ocio_profile = draft.tool_paths.resolved_ocio_profile();
+        draft.tool_paths.use_custom_ocio = draft.tool_paths.ocio_profile == OcioProfile::Custom;
+        dialogs.refresh_tool_statuses(&draft);
+        dialogs.settings_draft = Some(draft);
     }
 
+    let mut draft = dialogs.settings_draft.take().unwrap();
     let mut open = dialogs.settings_open;
+    let mut close_save = false;
+    let mut close_cancel = false;
+
     egui::Window::new("Settings")
         .open(&mut open)
         .collapsible(false)
         .resizable(true)
-        .default_width(600.0)
-        .default_height(620.0)
+        .default_width(620.0)
+        .default_height(640.0)
         .show(ctx, |ui| {
             egui::ScrollArea::vertical()
                 .max_height((ui.available_height() - 48.0).max(260.0))
@@ -118,93 +125,99 @@ pub fn show_settings_dialog(
                     section_card(ui, "External Tools & Native Engines", ACCENT_BLUE, |ui| {
                         form_row(ui, "FFmpeg Path", |ui, w| {
                             ui.add(
-                                egui::TextEdit::singleline(&mut settings.tool_paths.ffmpeg_path)
+                                egui::TextEdit::singleline(&mut draft.tool_paths.ffmpeg_path)
                                     .hint_text("ffmpeg (from PATH)")
                                     .desired_width((w - 84.0).max(120.0)),
                             );
                             if tonal_button(ui, "Browse", Vec2::new(76.0, 26.0)).clicked() {
                                 if let Some(p) = rfd::FileDialog::new().pick_file() {
-                                    settings.tool_paths.ffmpeg_path =
+                                    draft.tool_paths.ffmpeg_path =
                                         p.to_string_lossy().to_string();
-                                    dialogs.refresh_tool_statuses(settings);
+                                    dialogs.refresh_tool_statuses(&draft);
                                 }
                             }
                         });
 
                         form_row(ui, "FFprobe Path", |ui, w| {
                             ui.add(
-                                egui::TextEdit::singleline(&mut settings.tool_paths.ffprobe_path)
+                                egui::TextEdit::singleline(&mut draft.tool_paths.ffprobe_path)
                                     .hint_text("Auto-detected beside FFmpeg")
                                     .desired_width((w - 84.0).max(120.0)),
                             );
                             if tonal_button(ui, "Browse", Vec2::new(76.0, 26.0)).clicked() {
                                 if let Some(p) = rfd::FileDialog::new().pick_file() {
-                                    settings.tool_paths.ffprobe_path =
+                                    draft.tool_paths.ffprobe_path =
                                         p.to_string_lossy().to_string();
-                                    dialogs.refresh_tool_statuses(settings);
+                                    dialogs.refresh_tool_statuses(&draft);
                                 }
                             }
                         });
 
                         form_row(ui, "OCIO Config", |ui, w| {
-                            let mode_lbl = if settings.tool_paths.use_custom_ocio {
-                                "Custom .ocio file…"
-                            } else {
-                                "Bundled (ACES 1.3 Default)"
-                            };
                             ComboBox::from_id_salt("set_ocio_mode")
-                                .selected_text(mode_lbl)
+                                .selected_text(draft.tool_paths.ocio_profile.label())
                                 .width(w)
                                 .show_ui(ui, |ui| {
-                                    if ui
-                                        .selectable_value(
-                                            &mut settings.tool_paths.use_custom_ocio,
-                                            false,
-                                            "Bundled (ACES 1.3 Default)",
-                                        )
-                                        .changed()
-                                    {
-                                        dialogs.refresh_tool_statuses(settings);
-                                    }
-                                    if ui
-                                        .selectable_value(
-                                            &mut settings.tool_paths.use_custom_ocio,
-                                            true,
-                                            "Custom .ocio file…",
-                                        )
-                                        .changed()
-                                    {
-                                        dialogs.refresh_tool_statuses(settings);
+                                    for &profile in OcioProfile::ALL {
+                                        if ui
+                                            .selectable_value(
+                                                &mut draft.tool_paths.ocio_profile,
+                                                profile,
+                                                profile.label(),
+                                            )
+                                            .changed()
+                                        {
+                                            draft.tool_paths.use_custom_ocio =
+                                                profile == OcioProfile::Custom;
+                                            dialogs.refresh_tool_statuses(&draft);
+                                        }
                                     }
                                 });
                         });
 
-                        if settings.tool_paths.use_custom_ocio {
-                            form_row(ui, "Custom .ocio", |ui, w| {
-                                ui.add(
-                                    egui::TextEdit::singleline(
-                                        &mut settings.tool_paths.ocio_config_path,
-                                    )
-                                    .hint_text("/path/to/config.ocio")
-                                    .desired_width((w - 84.0).max(120.0)),
-                                );
-                                if tonal_button(ui, "Browse", Vec2::new(76.0, 26.0)).clicked() {
-                                    if let Some(p) = rfd::FileDialog::new()
-                                        .add_filter("OCIO Config", &["ocio"])
-                                        .pick_file()
-                                    {
-                                        settings.tool_paths.ocio_config_path =
-                                            p.to_string_lossy().to_string();
-                                        dialogs.refresh_tool_statuses(settings);
+                        match draft.tool_paths.ocio_profile {
+                            OcioProfile::Custom => {
+                                form_row(ui, "Custom .ocio", |ui, w| {
+                                    let resp = ui.add(
+                                        egui::TextEdit::singleline(
+                                            &mut draft.tool_paths.ocio_config_path,
+                                        )
+                                        .hint_text("/path/to/config.ocio")
+                                        .desired_width((w - 84.0).max(120.0)),
+                                    );
+                                    if resp.lost_focus() {
+                                        dialogs.refresh_tool_statuses(&draft);
                                     }
+                                    if tonal_button(ui, "Browse", Vec2::new(76.0, 26.0)).clicked() {
+                                        if let Some(p) = rfd::FileDialog::new()
+                                            .add_filter("OCIO Config", &["ocio"])
+                                            .pick_file()
+                                        {
+                                            draft.tool_paths.ocio_config_path =
+                                                p.to_string_lossy().to_string();
+                                            dialogs.refresh_tool_statuses(&draft);
+                                        }
+                                    }
+                                });
+                            }
+                            OcioProfile::Aces13Bundled => {
+                                if let Some(bundled) = find_bundled_ocio_config() {
+                                    ui.label(
+                                        RichText::new(format!("Bundled: {}", bundled.display()))
+                                            .size(11.0)
+                                            .color(TEXT_MUTED),
+                                    );
                                 }
-                            });
-                        } else if let Some(bundled) = find_bundled_ocio_config() {
-                            ui.label(
-                                RichText::new(format!("Bundled: {}", bundled.display()))
-                                    .size(11.0)
-                                    .color(TEXT_MUTED),
-                            );
+                            }
+                            OcioProfile::Aces20Cg | OcioProfile::Aces20Studio => {
+                                if let Some(spec) = draft.tool_paths.ocio_profile.effective_spec("") {
+                                    ui.label(
+                                        RichText::new(format!("Built-in OpenColorIO 2.5 config: {spec}"))
+                                            .size(11.0)
+                                            .color(TEXT_MUTED),
+                                    );
+                                }
+                            }
                         }
 
                         ui.add_space(4.0);
@@ -236,7 +249,7 @@ pub fn show_settings_dialog(
                         ui.horizontal(|ui| {
                             if tonal_button(ui, "↻ Re-check Tools", Vec2::new(124.0, 26.0)).clicked()
                             {
-                                dialogs.refresh_tool_statuses(settings);
+                                dialogs.refresh_tool_statuses(&draft);
                             }
                             if outline_button(ui, "Open Log File", Vec2::new(108.0, 26.0)).clicked()
                             {
@@ -248,12 +261,12 @@ pub fn show_settings_dialog(
                     section_card(ui, "Conversion Policies & Queue", ACCENT_GREEN, |ui| {
                         form_row(ui, "Output Collisions", |ui, w| {
                             ComboBox::from_id_salt("set_collision")
-                                .selected_text(settings.conversion.collision_policy.label())
+                                .selected_text(draft.conversion.collision_policy.label())
                                 .width(w)
                                 .show_ui(ui, |ui| {
                                     for &p in CollisionPolicy::ALL {
                                         ui.selectable_value(
-                                            &mut settings.conversion.collision_policy,
+                                            &mut draft.conversion.collision_policy,
                                             p,
                                             p.label(),
                                         );
@@ -263,12 +276,12 @@ pub fn show_settings_dialog(
 
                         form_row(ui, "Sequence Gaps", |ui, w| {
                             ComboBox::from_id_salt("set_gap")
-                                .selected_text(settings.conversion.sequence_gap_policy.label())
+                                .selected_text(draft.conversion.sequence_gap_policy.label())
                                 .width(w)
                                 .show_ui(ui, |ui| {
                                     for &p in SequenceGapPolicy::ALL {
                                         ui.selectable_value(
-                                            &mut settings.conversion.sequence_gap_policy,
+                                            &mut draft.conversion.sequence_gap_policy,
                                             p,
                                             p.label(),
                                         );
@@ -278,12 +291,12 @@ pub fn show_settings_dialog(
 
                         form_row(ui, "Metadata Policy", |ui, w| {
                             ComboBox::from_id_salt("set_meta")
-                                .selected_text(settings.conversion.metadata_policy.label())
+                                .selected_text(draft.conversion.metadata_policy.label())
                                 .width(w)
                                 .show_ui(ui, |ui| {
                                     for &p in MetadataPolicy::ALL {
                                         ui.selectable_value(
-                                            &mut settings.conversion.metadata_policy,
+                                            &mut draft.conversion.metadata_policy,
                                             p,
                                             p.label(),
                                         );
@@ -294,20 +307,26 @@ pub fn show_settings_dialog(
                         form_row(ui, "Parallel Workers", |ui, w| {
                             ui.spacing_mut().slider_width = (w - 80.0).max(120.0);
                             ui.add(
-                                egui::Slider::new(&mut settings.conversion.max_workers, 1..=8)
+                                egui::Slider::new(&mut draft.conversion.max_workers, 1..=8)
                                     .suffix(" jobs"),
                             );
                         });
 
+                        form_row(ui, "Sequence Import", |ui, _w| {
+                            ui.checkbox(
+                                &mut draft.conversion.auto_expand_sequence,
+                                "Auto-expand numbered sibling frames when adding a single frame",
+                            );
+                        });
                         form_row(ui, "Preflight", |ui, _w| {
                             ui.checkbox(
-                                &mut settings.conversion.strict_preflight,
+                                &mut draft.conversion.strict_preflight,
                                 "Prompt on warnings before converting",
                             );
                         });
                         form_row(ui, "Diagnostics", |ui, _w| {
                             ui.checkbox(
-                                &mut settings.conversion.show_diagnostics_menu,
+                                &mut draft.conversion.show_diagnostics_menu,
                                 "Show Diagnostics entry in Help menu",
                             );
                         });
@@ -316,7 +335,7 @@ pub fn show_settings_dialog(
                     section_card(ui, "Colorspace Auto-Detection Rules", ACCENT_PURPLE, |ui| {
                         ui.label(
                             RichText::new(
-                                "Filename suffix rules and custom tokens used when Input Colorspace is Auto-detect.",
+                                "Filename suffix rules and custom tokens used when Input Colorspace is Auto-detect (supports '=' or ':').",
                             )
                             .size(11.0)
                             .color(TEXT_MUTED),
@@ -326,27 +345,27 @@ pub fn show_settings_dialog(
                         form_row(ui, "8-bit Suffixes", |ui, w| {
                             ui.add(
                                 egui::TextEdit::singleline(
-                                    &mut settings.color_detection.custom_suffix_map_8,
+                                    &mut draft.color_detection.custom_suffix_map_8,
                                 )
-                                .hint_text("e.g. _col:sRGB - Texture, _alb:sRGB - Texture")
+                                .hint_text("e.g. _col=sRGB - Texture, _alb=sRGB - Texture")
                                 .desired_width(w),
                             );
                         });
                         form_row(ui, "16-bit Suffixes", |ui, w| {
                             ui.add(
                                 egui::TextEdit::singleline(
-                                    &mut settings.color_detection.custom_suffix_map_16,
+                                    &mut draft.color_detection.custom_suffix_map_16,
                                 )
-                                .hint_text("e.g. _disp:Raw, _exr:ACEScg")
+                                .hint_text("e.g. _disp=Raw, _exr=ACEScg")
                                 .desired_width(w),
                             );
                         });
                         form_row(ui, "32-bit Suffixes", |ui, w| {
                             ui.add(
                                 egui::TextEdit::singleline(
-                                    &mut settings.color_detection.custom_suffix_map_32,
+                                    &mut draft.color_detection.custom_suffix_map_32,
                                 )
-                                .hint_text("e.g. _height:Raw")
+                                .hint_text("e.g. _height=Raw")
                                 .desired_width(w),
                             );
                         });
@@ -358,7 +377,7 @@ pub fn show_settings_dialog(
                             ("srgb_texture", "sRGB Texture Suffix"),
                             ("raw", "Raw / Data Suffix"),
                         ] {
-                            let val = settings
+                            let val = draft
                                 .color_detection
                                 .patterns
                                 .entry(key.to_string())
@@ -375,7 +394,7 @@ pub fn show_settings_dialog(
                             ("srgb_texture", "Custom sRGB"),
                             ("raw", "Custom Raw"),
                         ] {
-                            let list = settings
+                            let list = draft
                                 .color_detection
                                 .custom_patterns
                                 .entry(key.to_string())
@@ -403,7 +422,7 @@ pub fn show_settings_dialog(
                         if outline_button(ui, "Reset Detection Rules", Vec2::new(150.0, 26.0))
                             .clicked()
                         {
-                            settings.color_detection = ColorDetectionSettings::default();
+                            draft.color_detection = ColorDetectionSettings::default();
                         }
                     });
                 });
@@ -412,19 +431,27 @@ pub fn show_settings_dialog(
             ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if primary_button(ui, "Save Settings", Vec2::new(124.0, 32.0)).clicked() {
-                        let _ = settings.save();
-                        saved = true;
-                        dialogs.settings_open = false;
+                        close_save = true;
                     }
                     if outline_button(ui, "Cancel", Vec2::new(88.0, 32.0)).clicked() {
-                        dialogs.settings_open = false;
+                        close_cancel = true;
                     }
                 });
             });
         });
 
-    if !open {
+    if close_save {
+        *settings = draft;
+        let _ = settings.save();
+        saved = true;
         dialogs.settings_open = false;
+        dialogs.settings_draft = None;
+    } else if close_cancel || !open {
+        dialogs.settings_open = false;
+        dialogs.settings_draft = None;
+        dialogs.refresh_tool_statuses(settings);
+    } else {
+        dialogs.settings_draft = Some(draft);
     }
     saved
 }
@@ -448,6 +475,14 @@ fn show_status_line(ui: &mut Ui, label: &str, status: Option<&Result<String, Str
     });
 }
 
+fn fmt_diag_status(status: Option<&Result<String, String>>) -> String {
+    match status {
+        Some(Ok(msg)) => format!("OK — {msg}"),
+        Some(Err(err)) => format!("ERROR — {err}"),
+        None => "Not checked".into(),
+    }
+}
+
 pub fn show_diagnostics_dialog(
     ctx: &egui::Context,
     dialogs: &mut DialogStates,
@@ -464,8 +499,12 @@ pub fn show_diagnostics_dialog(
     egui::Window::new("Diagnostics")
         .open(&mut open)
         .collapsible(false)
-        .default_width(580.0)
+        .default_width(600.0)
         .show(ctx, |ui| {
+            let profile = settings.tool_paths.resolved_ocio_profile();
+            let active_spec = profile
+                .effective_spec(&settings.tool_paths.ocio_config_path)
+                .unwrap_or_else(|| "(bundled default)".into());
             let bundled = find_bundled_ocio_config()
                 .map(|p| p.display().to_string())
                 .unwrap_or_else(|| "(not found)".into());
@@ -473,22 +512,25 @@ pub fn show_diagnostics_dialog(
                 "Multi-Converter v{} (Rust / egui + wgpu)\n\
                  OpenColorIO: {}\n\
                  OpenEXR: {} (DWAA default, DWAB, ZIP, PIZ, RLE, None, Mipmaps)\n\
-                 Bundled OCIO: {}\n\
-                 OCIO Status: {:?}\n\
+                 Active OCIO Profile: {} ({})\n\
+                 OCIO Status: {}\n\
+                 Bundled ACES 1.3: {}\n\
                  Settings File: {}\n\
                  Log File: {}\n\
-                 FFmpeg: {:?}\n\
-                 FFprobe: {:?}\n\
+                 FFmpeg: {}\n\
+                 FFprobe: {}\n\
                  HW Encoders: {}\n",
                 env!("CARGO_PKG_VERSION"),
                 ocio_version(),
                 openexr_version(),
+                profile.label(),
+                active_spec,
+                fmt_diag_status(dialogs.ocio_status.as_ref()),
                 bundled,
-                dialogs.ocio_status,
                 AppSettings::settings_file().display(),
                 AppSettings::log_file().display(),
-                dialogs.ffmpeg_status,
-                dialogs.ffprobe_status,
+                fmt_diag_status(dialogs.ffmpeg_status.as_ref()),
+                fmt_diag_status(dialogs.ffprobe_status.as_ref()),
                 hw_encoders.join(", ")
             );
             section_card(ui, "Environment & Native Libraries", ACCENT_CYAN, |ui| {
@@ -548,7 +590,10 @@ pub fn show_about_dialog(ctx: &egui::Context, dialogs: &mut DialogStates) {
                     .color(TEXT_MUTED),
                 );
                 ui.add_space(8.0);
-                ui.label(format!("• OpenColorIO {} (bundled ACES 1.3 + GPU 3D LUTs)", ocio_version()));
+                ui.label(format!(
+                    "• OpenColorIO {} (built-in ACES 2.0 CG & Studio, ACES 1.3, GPU 3D LUTs)",
+                    ocio_version()
+                ));
                 ui.label(format!(
                     "• OpenEXR {} (DWAA default, DWAB, Mipmaps, displayWindow crop)",
                     openexr_version()
@@ -700,19 +745,50 @@ pub fn show_custom_colorspace_dialog(
                     .desired_width(f32::INFINITY),
             );
             if let Some(cfg) = ocio {
-                let spaces = cfg.colorspace_names();
+                let spaces = cfg.all_colorspace_names();
                 if !spaces.is_empty() {
                     ui.add_space(6.0);
-                    ComboBox::from_id_salt("custom_cs_picker")
-                        .selected_text("Pick from loaded OCIO config…")
-                        .width(ui.available_width())
-                        .show_ui(ui, |ui| {
-                            for sp in spaces.iter().take(80) {
-                                if ui.selectable_label(dialogs.custom_cs_draft == *sp, sp).clicked()
-                                {
-                                    dialogs.custom_cs_draft = sp.clone();
-                                }
-                            }
+                    ui.add(
+                        egui::TextEdit::singleline(&mut dialogs.custom_cs_filter)
+                            .hint_text(format!("Filter {} colorspaces…", spaces.len()))
+                            .desired_width(f32::INFINITY),
+                    );
+                    let needle = dialogs.custom_cs_filter.trim().to_ascii_lowercase();
+                    ui.add_space(4.0);
+                    Frame::new()
+                        .fill(BG_SURFACE_LOW)
+                        .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::same(6))
+                        .show(ui, |ui| {
+                            egui::ScrollArea::vertical()
+                                .id_salt("custom_cs_list")
+                                .max_height(180.0)
+                                .show(ui, |ui| {
+                                    ui.set_min_width(ui.available_width());
+                                    let mut shown = 0usize;
+                                    for sp in &spaces {
+                                        if !needle.is_empty()
+                                            && !sp.to_ascii_lowercase().contains(&needle)
+                                        {
+                                            continue;
+                                        }
+                                        shown += 1;
+                                        if ui
+                                            .selectable_label(dialogs.custom_cs_draft == *sp, sp)
+                                            .clicked()
+                                        {
+                                            dialogs.custom_cs_draft = sp.clone();
+                                        }
+                                    }
+                                    if shown == 0 {
+                                        ui.label(
+                                            RichText::new("No matching colorspaces")
+                                                .size(11.0)
+                                                .color(TEXT_MUTED),
+                                        );
+                                    }
+                                });
                         });
                 }
             }

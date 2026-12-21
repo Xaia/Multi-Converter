@@ -12,7 +12,7 @@ Built with **Rust**, **egui / wgpu**, native **OpenEXR 3.3**, native **OpenColor
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux-383c47)](https://github.com/Xaia/Multi-Converter/releases/latest)
 [![License](https://img.shields.io/badge/license-MIT-64748b)](LICENSE)
 
-[**Download v0.3.0**](https://github.com/Xaia/Multi-Converter/releases/latest) · [**Website**](https://multiconverter.xaia.ovh/) · [**Legacy Python Branch**](https://github.com/Xaia/Multi-Converter/tree/python-legacy)
+[**Download v0.4.0**](https://github.com/Xaia/Multi-Converter/releases/latest) · [**Website**](https://multiconverter.xaia.ovh/) · [**Legacy Python Branch**](https://github.com/Xaia/Multi-Converter/tree/python-legacy)
 
 </div>
 
@@ -52,7 +52,7 @@ Multi-Converter replaces bloated multi-tool pipelines with one fast, artist-frie
 - **DWAA compression by default** for EXR exports across all tabs (selectable: `DWAA`, `DWAB`, `ZIP`, `PIZ`, `RLE`, `None`) with adjustable DWA level.
 - **No stretched EXR edges** — `displayWindow` normalization crops overscan and zero-fills cropped `dataWindow` bounds on every read.
 - **Native tiled mipmap generation** (`MIPMAP_LEVELS`) for EXR outputs.
-- **Bundled ACES 1.3 config & LUTs** with custom `.ocio` config support and live GPU 3D LUT viewport previews.
+- **Built-in ACES 2.0 CG & Studio configs** (OpenColorIO 2.5 `v4.0.0`) alongside bundled **ACES 1.3** and custom `.ocio` configs, with explicit **Display View Transform** selection (SDR 100 nits, HDR 500–4000 nits, Un-tone-mapped) and GPU 3D LUT / HDR f32 viewport previews.
 - **Smart auto-detection** — `acescg` filename precedence, chromaticities matching, data-map raw preservation, Shift/Ctrl multi-select, and per-file `Custom…` colorspace overrides.
 - **EXR Header Inspector** — right-click any `.exr` in the file list to inspect `displayWindow`, `dataWindow`, compression, bit depth, channels, and chromaticities.
 - **PNG HDR `cICP` tagging** — pure-Rust chunk injection for `BT.2100 PQ` and `BT.2100 HLG` with conflicting metadata removal.

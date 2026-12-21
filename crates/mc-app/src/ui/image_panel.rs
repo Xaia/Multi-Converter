@@ -1,39 +1,46 @@
 use egui::{Color32, ComboBox, CornerRadius, DragValue, RichText, Sense, Stroke, Ui, Vec2};
 use mc_core::settings::{
-    BitDepth, ImageConversionSettings, ImageFormat, ImageOutputMode, ResampleFilter, ScalingMode,
+    BitDepth, ImageConversionSettings, ImageFormat, ImageOutputMode, OcioProfile, ResampleFilter,
+    ScalingMode,
 };
-use mc_native::ExrCompression;
+use mc_native::{ExrCompression, OcioConfig};
 
 use crate::theme::{
     form_row, section_card, tonal_button, ACCENT_AMBER, ACCENT_BLUE, ACCENT_CYAN, ACCENT_GREEN,
     ACCENT_PINK, ACCENT_PURPLE, BORDER_SUBTLE, TEXT_HINT, TEXT_MUTED,
 };
 
-const INPUT_SPACES: &[&str] = &[
+const CORE_INPUT_SPACES: &[&str] = &[
     "Auto-detect",
-    "sRGB - Texture",
-    "sRGB - Display",
-    "Linear Rec.709 (sRGB)",
     "ACEScg",
     "ACES2065-1",
+    "ACEScct",
+    "sRGB - Texture",
+    "Linear Rec.709 (sRGB)",
+    "sRGB - Display",
     "Raw",
 ];
 
-const OUTPUT_SPACES: &[&str] = &[
+const CORE_SCENE_OUTPUT_SPACES: &[&str] = &[
     "ACEScg",
     "ACES2065-1",
+    "ACEScct",
     "sRGB - Texture",
     "Linear Rec.709 (sRGB)",
+];
+
+const FALLBACK_DISPLAY_SPACES: &[&str] = &[
     "sRGB - Display",
     "Rec.1886 Rec.709 - Display",
-    "Rec.1886 Rec.2020 - Display",
-    "Rec.2100-HLG - Display",
+    "Display P3 - Display",
     "Rec.2100-PQ - Display",
     "ST2084-P3-D65 - Display",
-    "P3-D60 - Display",
-    "P3-D65 - Display",
-    "P3-DCI - Display",
-    "Raw (No Conversion)",
+];
+
+const SEQ_MP4_FALLBACK_DISPLAYS: &[&str] = &[
+    "sRGB - Display",
+    "Rec.1886 Rec.709 - Display",
+    "Gamma 2.2 Rec.709 - Display",
 ];
 
 const PNG_HDR_PRESETS: &[&str] = &[
@@ -70,7 +77,14 @@ const TILE_SIZES: &[(u32, &str)] = &[
     (128, "128×128 Tiled"),
 ];
 
-pub fn show_image_panel(ui: &mut Ui, s: &mut ImageConversionSettings) {
+/// Renders the Image conversion settings panel.
+/// Returns `true` if the user changed the OCIO profile or custom `.ocio` path so the app can sync & reload.
+pub fn show_image_panel(
+    ui: &mut Ui,
+    s: &mut ImageConversionSettings,
+    ocio: Option<&OcioConfig>,
+) -> bool {
+    let mut ocio_changed = false;
     let is_seq_mp4 = s.output_mode == ImageOutputMode::SequenceToMp4;
 
     // 1. Output Format
@@ -85,10 +99,13 @@ pub fn show_image_panel(ui: &mut Ui, s: &mut ImageConversionSettings) {
                             && m == ImageOutputMode::SequenceToMp4
                             && !matches!(
                                 s.output_colorspace.as_str(),
-                                "sRGB - Display" | "Rec.1886 Rec.709 - Display"
+                                "sRGB - Display"
+                                    | "Rec.1886 Rec.709 - Display"
+                                    | "Gamma 2.2 Rec.709 - Display"
                             )
                         {
                             s.output_colorspace = "sRGB - Display".into();
+                            s.ocio_view.clear();
                         }
                     }
                 });
@@ -127,64 +144,178 @@ pub fn show_image_panel(ui: &mut Ui, s: &mut ImageConversionSettings) {
 
     // 2. Color Management (OCIO)
     section_card(ui, "Color Management (OpenColorIO)", ACCENT_GREEN, |ui| {
+        let displays: Vec<String> = ocio
+            .map(|c| c.displays())
+            .filter(|d| !d.is_empty())
+            .unwrap_or_else(|| {
+                FALLBACK_DISPLAY_SPACES
+                    .iter()
+                    .map(|s| (*s).to_string())
+                    .collect()
+            });
+        let extra_spaces: Vec<String> = ocio
+            .map(|c| c.scene_colorspace_names())
+            .unwrap_or_default();
+
         form_row(ui, "Input Space", |ui, w| {
             ComboBox::from_id_salt("img_in_cs")
                 .selected_text(&s.input_colorspace)
                 .width(w)
                 .show_ui(ui, |ui| {
-                    for &cs in INPUT_SPACES {
+                    for &cs in CORE_INPUT_SPACES {
                         ui.selectable_value(&mut s.input_colorspace, cs.into(), cs);
+                    }
+                    let mut extra: Vec<&String> = extra_spaces
+                        .iter()
+                        .filter(|sp| {
+                            !CORE_INPUT_SPACES
+                                .iter()
+                                .any(|c| c.eq_ignore_ascii_case(sp.as_str()))
+                        })
+                        .collect();
+                    if !extra.is_empty() {
+                        ui.separator();
+                        ui.label(
+                            RichText::new("Active OCIO Config Spaces")
+                                .size(10.5)
+                                .color(TEXT_HINT),
+                        );
+                        extra.sort();
+                        for sp in extra {
+                            ui.selectable_value(&mut s.input_colorspace, sp.clone(), sp);
+                        }
                     }
                 });
         });
 
         form_row(ui, "Output Space", |ui, w| {
-            let spaces: &[&str] = if is_seq_mp4 {
-                &["sRGB - Display", "Rec.1886 Rec.709 - Display"]
-            } else {
-                OUTPUT_SPACES
-            };
             ComboBox::from_id_salt("img_out_cs")
                 .selected_text(&s.output_colorspace)
                 .width(w)
                 .show_ui(ui, |ui| {
-                    for &cs in spaces {
-                        ui.selectable_value(&mut s.output_colorspace, cs.into(), cs);
+                    let prev_out = s.output_colorspace.clone();
+                    if is_seq_mp4 {
+                        let sdr_displays: Vec<String> = displays
+                            .iter()
+                            .filter(|d| {
+                                let lo = d.to_ascii_lowercase();
+                                lo.contains("srgb") || lo.contains("709")
+                            })
+                            .cloned()
+                            .collect();
+                        if sdr_displays.is_empty() {
+                            for &cs in SEQ_MP4_FALLBACK_DISPLAYS {
+                                ui.selectable_value(&mut s.output_colorspace, cs.into(), cs);
+                            }
+                        } else {
+                            for d in &sdr_displays {
+                                ui.selectable_value(&mut s.output_colorspace, d.clone(), d);
+                            }
+                        }
+                    } else {
+                        ui.label(RichText::new("Scene / Working").size(10.5).color(TEXT_HINT));
+                        for &cs in CORE_SCENE_OUTPUT_SPACES {
+                            ui.selectable_value(&mut s.output_colorspace, cs.into(), cs);
+                        }
+                        ui.separator();
+                        ui.label(
+                            RichText::new("Displays (ACES Output Transform)")
+                                .size(10.5)
+                                .color(TEXT_HINT),
+                        );
+                        for d in &displays {
+                            ui.selectable_value(&mut s.output_colorspace, d.clone(), d);
+                        }
+                        ui.separator();
+                        ui.selectable_value(
+                            &mut s.output_colorspace,
+                            "Raw (No Conversion)".into(),
+                            "Raw (No Conversion)",
+                        );
+                    }
+                    if s.output_colorspace != prev_out {
+                        s.ocio_view.clear();
                     }
                 });
         });
 
+        // Explicit Display View Transform selector (essential for ACES 2.0 SDR/HDR nit targets & Un-tone-mapped)
+        if let Some(cfg) = ocio {
+            if displays.iter().any(|d| d == &s.output_colorspace) {
+                let views = cfg.views(&s.output_colorspace);
+                if !views.is_empty() {
+                    if !s.ocio_view.is_empty() && !views.iter().any(|v| v == &s.ocio_view) {
+                        s.ocio_view.clear();
+                    }
+                    let default_lbl = format!("Default ({})", views[0]);
+                    let current_lbl = if s.ocio_view.is_empty() {
+                        default_lbl.clone()
+                    } else {
+                        s.ocio_view.clone()
+                    };
+                    form_row(ui, "Display View", |ui, w| {
+                        ComboBox::from_id_salt("img_ocio_view")
+                            .selected_text(current_lbl)
+                            .width(w)
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut s.ocio_view, String::new(), &default_lbl);
+                                ui.separator();
+                                for v in &views {
+                                    ui.selectable_value(&mut s.ocio_view, v.clone(), v);
+                                }
+                            });
+                    });
+                }
+            }
+        }
+
         form_row(ui, "OCIO Config", |ui, w| {
-            let mode_lbl = if s.use_custom_ocio {
-                "Custom .ocio file…"
-            } else {
-                "Bundled (ACES 1.3 Default)"
-            };
             ComboBox::from_id_salt("img_ocio_mode")
-                .selected_text(mode_lbl)
+                .selected_text(s.ocio_profile.label())
                 .width(w)
                 .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut s.use_custom_ocio, false, "Bundled (ACES 1.3 Default)");
-                    ui.selectable_value(&mut s.use_custom_ocio, true, "Custom .ocio file…");
+                    for &profile in OcioProfile::ALL {
+                        if ui
+                            .selectable_value(&mut s.ocio_profile, profile, profile.label())
+                            .changed()
+                        {
+                            s.use_custom_ocio = profile == OcioProfile::Custom;
+                            s.ocio_view.clear();
+                            ocio_changed = true;
+                        }
+                    }
                 });
         });
 
-        if s.use_custom_ocio {
+        if s.ocio_profile == OcioProfile::Custom {
             form_row(ui, "Config Path", |ui, w| {
-                ui.add(
+                let resp = ui.add(
                     egui::TextEdit::singleline(&mut s.ocio_config_path)
                         .hint_text("Path to .ocio config")
                         .desired_width((w - 84.0).max(120.0)),
                 );
+                if resp.lost_focus() {
+                    ocio_changed = true;
+                }
                 if tonal_button(ui, "Browse", Vec2::new(76.0, 26.0)).clicked() {
                     if let Some(p) = rfd::FileDialog::new()
                         .add_filter("OCIO Config", &["ocio"])
                         .pick_file()
                     {
                         s.ocio_config_path = p.to_string_lossy().to_string();
+                        ocio_changed = true;
                     }
                 }
             });
+        } else if let Some(cfg) = ocio {
+            let name = cfg.name();
+            if !name.is_empty() {
+                ui.label(
+                    RichText::new(format!("Active config: {name}"))
+                        .size(10.5)
+                        .color(TEXT_MUTED),
+                );
+            }
         }
     });
 
@@ -461,6 +592,8 @@ pub fn show_image_panel(ui: &mut Ui, s: &mut ImageConversionSettings) {
                 .color(TEXT_MUTED),
         );
     });
+
+    ocio_changed
 }
 
 fn parse_hex_color(raw: &str) -> Color32 {

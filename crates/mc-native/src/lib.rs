@@ -7,7 +7,8 @@ pub use exr::{
     ExrCompression, ExrError, ExrHeader, ExrImage, ExrWriteOptions,
 };
 pub use ocio::{
-    find_bundled_ocio_config, ocio_version, BakedLut3D, CpuProcessor, OcioConfig, OcioError,
+    builtin_ocio_configs, find_bundled_ocio_config, ocio_version, BakedLut3D, BuiltinOcioConfig,
+    CpuProcessor, OcioConfig, OcioError, ACES_1_3_CG_URI, ACES_2_0_CG_URI, ACES_2_0_STUDIO_URI,
     UI_COLORSPACES,
 };
 
@@ -99,5 +100,80 @@ mod tests {
         let read = read_exr_display_window(&path).unwrap();
         assert_eq!((read.width, read.height, read.channels), (w, h, 3));
         assert!((read.pixels[0] - 0.42).abs() < 0.02);
+    }
+
+    #[test]
+    fn aces_2_0_cg_and_studio_configs_transform_and_views() {
+        let builtins = builtin_ocio_configs();
+        assert!(
+            builtins.iter().any(|b| b.name.contains("cg-config-v4.0.0_aces-v2.0")),
+            "expected ACES 2.0 CG built-in config in {builtins:?}"
+        );
+        assert!(
+            builtins.iter().any(|b| b.name.contains("studio-config-v4.0.0_aces-v2.0")),
+            "expected ACES 2.0 Studio built-in config in {builtins:?}"
+        );
+
+        let cg = OcioConfig::aces_2_0_cg().expect("ACES 2.0 CG built-in config should load");
+        assert!(cg.source_spec().starts_with("ocio://"));
+        let displays = cg.displays();
+        assert!(
+            displays.iter().any(|d| d == "sRGB - Display"),
+            "displays={displays:?}"
+        );
+        let srgb_views = cg.views("sRGB - Display");
+        assert!(
+            srgb_views.iter().any(|v| v.contains("ACES 2.0")),
+            "srgb_views={srgb_views:?}"
+        );
+
+        // ACES 2.0 SDR 100 nits tone-mapped mid-grey (0.18) -> ~0.35..0.55 in sRGB - Display
+        let proc_sdr = cg.processor("ACEScg", "sRGB - Display").unwrap();
+        let mut mid = [0.18f32, 0.18, 0.18];
+        proc_sdr.apply_rgb_f32(&mut mid).unwrap();
+        assert!(mid[0] > 0.28 && mid[0] < 0.60, "ACES 2.0 mid_grey={mid:?}");
+        assert!((mid[0] - mid[1]).abs() < 1e-4);
+
+        // Explicit Un-tone-mapped view should differ noticeably from ACES 2.0 SDR tone-mapped on HDR 2.0
+        if let Some(unmapped) = srgb_views.iter().find(|v| v.contains("Un-tone-mapped")) {
+            let proc_unmapped = cg
+                .processor_with_view("ACEScg", "sRGB - Display", unmapped)
+                .unwrap();
+            let mut hdr_tm = [2.0f32, 2.0, 2.0];
+            let mut hdr_un = [2.0f32, 2.0, 2.0];
+            proc_sdr.apply_rgb_f32(&mut hdr_tm).unwrap();
+            proc_unmapped.apply_rgb_f32(&mut hdr_un).unwrap();
+            assert!(
+                hdr_tm[0] < hdr_un[0] - 0.05,
+                "expected ACES 2.0 rolloff ({hdr_tm:?}) < un-tone-mapped ({hdr_un:?})"
+            );
+        }
+
+        // sRGB - Texture -> ACEScg linearizes sRGB 0.5 to ~0.21 linear
+        let proc_tex = cg.processor("sRGB - Texture", "ACEScg").unwrap();
+        let mut grey = [0.5f32, 0.5, 0.5];
+        proc_tex.apply_rgb_f32(&mut grey).unwrap();
+        assert!(grey[0] > 0.18 && grey[0] < 0.25, "sRGB 0.5 -> ACEScg={grey:?}");
+
+        // 1-channel mono interleaved transform works without panicking or erroring
+        let mut mono = [0.5f32, 0.25, 0.75];
+        proc_tex.apply_interleaved(&mut mono, 1).unwrap();
+        assert!(mono[0] > 0.18 && mono[0] < 0.25, "mono={mono:?}");
+
+        // ACES 2.0 Studio config includes camera log spaces (e.g. ARRI LogC4)
+        let studio =
+            OcioConfig::aces_2_0_studio().expect("ACES 2.0 Studio built-in config should load");
+        let studio_spaces = studio.all_colorspace_names();
+        let logc4 = studio_spaces
+            .iter()
+            .find(|s| s.to_ascii_lowercase().contains("logc4"))
+            .expect("ACES 2.0 Studio should contain ARRI LogC4");
+        let proc_cam = studio.processor(logc4, "ACEScg").unwrap();
+        let mut cam_mid = [0.2784f32, 0.2784, 0.2784];
+        proc_cam.apply_rgb_f32(&mut cam_mid).unwrap();
+        assert!(
+            cam_mid[0] > 0.05 && cam_mid[0] < 0.4,
+            "LogC4 mid -> ACEScg={cam_mid:?}"
+        );
     }
 }

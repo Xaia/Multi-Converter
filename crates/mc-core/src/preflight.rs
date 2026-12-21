@@ -81,10 +81,10 @@ pub fn run_preflight_video(
             }
         }
         SequenceRangeMode::FrameRange => {
-            if settings.sequence_end_frame < settings.sequence_start_frame {
+            if settings.range_end_frame < settings.range_start_frame {
                 report.errors.push(format!(
                     "Invalid frame range: End ({}) must be >= Start ({}).",
-                    settings.sequence_end_frame, settings.sequence_start_frame
+                    settings.range_end_frame, settings.range_start_frame
                 ));
             }
         }

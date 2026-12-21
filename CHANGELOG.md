@@ -4,6 +4,39 @@ All notable changes to Multi-Converter are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.4.0] - 2026-12-21
+
+### Added
+
+- **Built-in ACES 2.0 CG & Studio OCIO 2.5 support:**
+  - Official OpenColorIO 2.5 built-in configs (`ocio://cg-config-v4.0.0_aces-v2.0_ocio-v2.5` as default and `ocio://studio-config-v4.0.0_aces-v2.0_ocio-v2.5` with camera log spaces like ARRI LogC3/C4, RED Log3G10, Sony S-Log3, Apple Log, Canon Log), alongside bundled **ACES 1.3** and custom `.ocio` files.
+  - Explicit **Display View Transform** selector in the Image tab (e.g. `ACES 2.0 - SDR 100 nits (Rec.709)`, `ACES 2.0 - HDR 500/1000/2000/4000 nits`, `Un-tone-mapped`).
+  - Dynamic OCIO colorspace and display menus across Image, Video, Quick Edit, and the searchable Custom Colorspace Override picker.
+- **Quick Edit ImageSequence export & HDR EXR playback:**
+  - Full `ImageSequence` support for single-pass joined MP4 export and per-shot MP4/EXR/PNG/JPEG export (with sanitized shot names, selectable EXR compression, and `First Frame #` numbering).
+  - Full-precision `f32` OCIO preview transforms for EXR viewport frames and filmstrip thumbnails (eliminates HDR > 1.0 highlight clipping and dark linear thumbnails).
+- **Workflow & UX improvements:**
+  - `auto_expand_sequence` setting to automatically expand sibling numbered frames on import.
+  - Multi-select right-click colorspace overrides across all selected files.
+  - **Open Output Folder** button beside the green `✓ Done` completion banner.
+  - `.mxf` and `.m4v` support in file pickers, plus adjustable `DWA Level` for Video → EXR.
+
+### Fixed
+
+- **Windows Unicode EXR paths:** Open EXR files via `MultiByteToWideChar` + `Imf::StdOFStream`/`Imf::StdIFStream` so non-ASCII filenames read and write cleanly on Windows.
+- **Video scrubber & range bugs:** Fixed `clamp(i + 0.05, dur)` panic, throttled FFmpeg scrub requests (`75ms`), preserved 16:9 preview aspect ratio, stopped infinite repaint loops, and decoupled `FrameRange` (1-based clip frames) from `sequence_start_frame` (`1001` output numbering).
+- **Video encoding fixes:** Fixed `libx265` Two-Pass parameters (`-x265-params`), Linux VAAPI device & `hwupload` filter, and wired actual FPS, DWA level, and active OCIO config into Video → EXR extraction.
+- **Color pipeline fixes:** Fixed `srgb_rec709_scene` alias mapping, added 1-channel monochrome OCIO transforms, fixed UTF-8/dotted-stem panic in `strip_colorspace_suffix`, accepted both `=` and `:` in custom suffix maps, stopped forcing `emissive` maps to `Raw`, and surfaced OCIO load errors in the job queue.
+- **UI polish:** Buffered Settings edits in a draft so **Cancel** properly reverts changes, wired Quick Edit undo snapshots on inspector trims and timeline drags, replaced full image decoding on Quick Edit import with fast header/dimension probing, cleaned up Diagnostics output, and added `$ORIGIN/lib` Linux RPATH.
+
+---
+
+## [0.3.0] - 2026-12-21
+
+- Rewrote Multi-Converter in **Rust + egui/wgpu** with native **OpenEXR 3.3.2** (DWAA default, tiled mipmaps, `displayWindow` normalization), **OpenColorIO 2.5.1**, real-time audio-synced **Quick Edit** (`cpal` + `ringbuf`), and new **MC** monogram app icons. Legacy Python version preserved on `python-legacy`.
+
+---
+
 ## [0.2.0] - 2026-05-20
 
 ### Added

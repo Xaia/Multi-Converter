@@ -4,11 +4,20 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <mutex>
 #include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 #include <OpenColorIO/OpenColorIO.h>
 
@@ -23,6 +32,7 @@
 #include <OpenEXR/ImfInputFile.h>
 #include <OpenEXR/ImfOutputFile.h>
 #include <OpenEXR/ImfStandardAttributes.h>
+#include <OpenEXR/ImfStdIO.h>
 #include <OpenEXR/ImfStringAttribute.h>
 #include <OpenEXR/ImfThreading.h>
 #include <OpenEXR/ImfTiledOutputFile.h>
@@ -42,6 +52,21 @@ void ensure_exr_threads_initialized() {
             Imf::setGlobalThreadCount(static_cast<int>(hw));
         }
     });
+}
+
+std::filesystem::path utf8_to_fs_path(const std::string& utf8) {
+#ifdef _WIN32
+    if (utf8.empty()) {
+        return {};
+    }
+    int wlen = MultiByteToWideChar(CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), nullptr, 0);
+    if (wlen > 0) {
+        std::wstring wide(static_cast<std::size_t>(wlen), L'\0');
+        MultiByteToWideChar(CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), wide.data(), wlen);
+        return std::filesystem::path(std::move(wide));
+    }
+#endif
+    return std::filesystem::path(utf8);
 }
 
 std::string compression_to_string(Imf::Compression c) {
@@ -177,11 +202,38 @@ rust::String ocio_version() {
     return rust::String(OCIO::GetVersion());
 }
 
+rust::Vec<OcioBuiltinConfigInfo> ocio_builtin_configs() {
+    rust::Vec<OcioBuiltinConfigInfo> out;
+    const auto& reg = OCIO::BuiltinConfigRegistry::Get();
+    const std::size_t n = reg.getNumBuiltinConfigs();
+    for (std::size_t i = 0; i < n; ++i) {
+        OcioBuiltinConfigInfo info{};
+        const char* name = reg.getBuiltinConfigName(i);
+        const char* ui_name = reg.getBuiltinConfigUIName(i);
+        info.name = rust::String(name ? name : "");
+        info.ui_name = rust::String(ui_name ? ui_name : "");
+        info.is_recommended = reg.isBuiltinConfigRecommended(i);
+        out.push_back(std::move(info));
+    }
+    return out;
+}
+
 std::unique_ptr<OcioConfigHandle> ocio_config_from_file(rust::Str path) {
     std::string p(path.data(), path.size());
     OCIO::ConstConfigRcPtr cfg = OCIO::Config::CreateFromFile(p.c_str());
     if (!cfg) {
         throw std::runtime_error("OpenColorIO failed to load config: " + p);
+    }
+    auto impl = std::make_unique<OcioConfigHandle::Impl>();
+    impl->config = std::move(cfg);
+    return std::make_unique<OcioConfigHandle>(std::move(impl));
+}
+
+std::unique_ptr<OcioConfigHandle> ocio_config_from_builtin(rust::Str name) {
+    std::string n(name.data(), name.size());
+    OCIO::ConstConfigRcPtr cfg = OCIO::Config::CreateFromBuiltinConfig(n.c_str());
+    if (!cfg) {
+        throw std::runtime_error("OpenColorIO failed to load built-in config: " + n);
     }
     auto impl = std::make_unique<OcioConfigHandle::Impl>();
     impl->config = std::move(cfg);
@@ -198,6 +250,11 @@ std::unique_ptr<OcioConfigHandle> ocio_config_from_env() {
     return std::make_unique<OcioConfigHandle>(std::move(impl));
 }
 
+rust::String ocio_config_name(const OcioConfigHandle& cfg) {
+    const char* name = cfg.impl().config->getName();
+    return rust::String(name ? name : "");
+}
+
 rust::Vec<rust::String> ocio_config_colorspaces(const OcioConfigHandle& cfg) {
     rust::Vec<rust::String> out;
     const auto& c = cfg.impl().config;
@@ -209,12 +266,54 @@ rust::Vec<rust::String> ocio_config_colorspaces(const OcioConfigHandle& cfg) {
     return out;
 }
 
+rust::Vec<rust::String> ocio_config_scene_colorspaces(const OcioConfigHandle& cfg) {
+    rust::Vec<rust::String> out;
+    const auto& c = cfg.impl().config;
+    int n = c->getNumColorSpaces(OCIO::SEARCH_REFERENCE_SPACE_SCENE, OCIO::COLORSPACE_ACTIVE);
+    for (int i = 0; i < n; ++i) {
+        const char* name = c->getColorSpaceNameByIndex(
+            OCIO::SEARCH_REFERENCE_SPACE_SCENE,
+            OCIO::COLORSPACE_ACTIVE,
+            i
+        );
+        if (name) out.push_back(rust::String(name));
+    }
+    return out;
+}
+
+rust::Vec<rust::String> ocio_config_all_colorspaces(const OcioConfigHandle& cfg) {
+    rust::Vec<rust::String> out;
+    const auto& c = cfg.impl().config;
+    int n = c->getNumColorSpaces(OCIO::SEARCH_REFERENCE_SPACE_ALL, OCIO::COLORSPACE_ALL);
+    for (int i = 0; i < n; ++i) {
+        const char* name = c->getColorSpaceNameByIndex(
+            OCIO::SEARCH_REFERENCE_SPACE_ALL,
+            OCIO::COLORSPACE_ALL,
+            i
+        );
+        if (name) out.push_back(rust::String(name));
+    }
+    return out;
+}
+
 rust::Vec<rust::String> ocio_config_displays(const OcioConfigHandle& cfg) {
     rust::Vec<rust::String> out;
     const auto& c = cfg.impl().config;
     int n = c->getNumDisplays();
     for (int i = 0; i < n; ++i) {
         const char* name = c->getDisplay(i);
+        if (name) out.push_back(rust::String(name));
+    }
+    return out;
+}
+
+rust::Vec<rust::String> ocio_config_views(const OcioConfigHandle& cfg, rust::Str display) {
+    rust::Vec<rust::String> out;
+    std::string d(display.data(), display.size());
+    const auto& c = cfg.impl().config;
+    int n = c->getNumViews(d.c_str());
+    for (int i = 0; i < n; ++i) {
+        const char* name = c->getView(d.c_str(), i);
         if (name) out.push_back(rust::String(name));
     }
     return out;
@@ -256,13 +355,15 @@ bool ocio_config_is_display_space(const OcioConfigHandle& cfg, rust::Str name) {
     return cs && cs->getReferenceSpaceType() == OCIO::REFERENCE_SPACE_DISPLAY;
 }
 
-std::unique_ptr<OcioCpuProcHandle> ocio_create_processor(
+std::unique_ptr<OcioCpuProcHandle> ocio_create_processor_with_view(
     const OcioConfigHandle& cfg,
     rust::Str src,
-    rust::Str dst
+    rust::Str dst,
+    rust::Str view
 ) {
     std::string s(src.data(), src.size());
     std::string d(dst.data(), dst.size());
+    std::string v(view.data(), view.size());
     const auto& c = cfg.impl().config;
 
     auto src_space = c->getColorSpace(s.c_str());
@@ -271,34 +372,54 @@ std::unique_ptr<OcioCpuProcHandle> ocio_create_processor(
         throw std::runtime_error("OCIO colorspace not found: src='" + s + "', dst='" + d + "'");
     }
 
-    bool dst_is_display_device = false;
-    const std::string display_name = dst_space->getName();
-    for (int i = 0; i < c->getNumDisplays(); ++i) {
-        const char* disp = c->getDisplay(i);
-        if (disp && display_name == disp) {
-            dst_is_display_device = true;
-            break;
+    auto is_display_device = [&](const std::string& name) -> bool {
+        for (int i = 0; i < c->getNumDisplays(); ++i) {
+            const char* disp = c->getDisplay(i);
+            if (disp && name == disp) {
+                return true;
+            }
         }
-    }
+        return false;
+    };
+
+    const std::string src_name = src_space->getName();
+    const std::string dst_name = dst_space->getName();
+    const bool src_is_scene = src_space->getReferenceSpaceType() == OCIO::REFERENCE_SPACE_SCENE;
+    const bool dst_is_scene = dst_space->getReferenceSpaceType() == OCIO::REFERENCE_SPACE_SCENE;
+    const bool src_is_display = src_space->getReferenceSpaceType() == OCIO::REFERENCE_SPACE_DISPLAY;
+    const bool dst_is_display = dst_space->getReferenceSpaceType() == OCIO::REFERENCE_SPACE_DISPLAY;
 
     OCIO::ConstProcessorRcPtr proc;
-    if (src_space->getReferenceSpaceType() == OCIO::REFERENCE_SPACE_SCENE
-        && dst_space->getReferenceSpaceType() == OCIO::REFERENCE_SPACE_DISPLAY
-        && dst_is_display_device) {
-        const char* default_view = c->getDefaultView(display_name.c_str());
+    if (src_is_scene && dst_is_display && is_display_device(dst_name)) {
+        const char* chosen_view = !v.empty() ? v.c_str() : c->getDefaultView(dst_name.c_str());
         proc = c->getProcessor(
-            s.c_str(),
-            display_name.c_str(),
-            default_view ? default_view : "",
+            src_name.c_str(),
+            dst_name.c_str(),
+            chosen_view ? chosen_view : "",
             OCIO::TRANSFORM_DIR_FORWARD
         );
+    } else if (src_is_display && dst_is_scene && is_display_device(src_name) && !v.empty()) {
+        proc = c->getProcessor(
+            dst_name.c_str(),
+            src_name.c_str(),
+            v.c_str(),
+            OCIO::TRANSFORM_DIR_INVERSE
+        );
     } else {
-        proc = c->getProcessor(s.c_str(), d.c_str());
+        proc = c->getProcessor(src_name.c_str(), dst_name.c_str());
     }
 
     auto impl = std::make_unique<OcioCpuProcHandle::Impl>();
     impl->proc = proc->getDefaultCPUProcessor();
     return std::make_unique<OcioCpuProcHandle>(std::move(impl));
+}
+
+std::unique_ptr<OcioCpuProcHandle> ocio_create_processor(
+    const OcioConfigHandle& cfg,
+    rust::Str src,
+    rust::Str dst
+) {
+    return ocio_create_processor_with_view(cfg, src, dst, rust::Str(""));
 }
 
 std::unique_ptr<OcioCpuProcHandle> ocio_create_display_processor(
@@ -387,14 +508,24 @@ rust::String openexr_version() {
 ExrHeaderInfo exr_read_header_info(rust::Str path) {
     ensure_exr_threads_initialized();
     std::string p(path.data(), path.size());
-    Imf::InputFile file(p.c_str());
+    std::ifstream ifs(utf8_to_fs_path(p), std::ios::binary);
+    if (!ifs.is_open()) {
+        throw std::runtime_error("Unable to open EXR for read: " + p);
+    }
+    Imf::StdIFStream istream(ifs, p.c_str());
+    Imf::InputFile file(istream);
     return extract_header_info(file.header());
 }
 
 ExrReadOutput exr_read_display_window(rust::Str path) {
     ensure_exr_threads_initialized();
     std::string p(path.data(), path.size());
-    Imf::InputFile file(p.c_str());
+    std::ifstream ifs(utf8_to_fs_path(p), std::ios::binary);
+    if (!ifs.is_open()) {
+        throw std::runtime_error("Unable to open EXR for read: " + p);
+    }
+    Imf::StdIFStream istream(ifs, p.c_str());
+    Imf::InputFile file(istream);
     const Imf::Header& header = file.header();
 
     const ExrHeaderInfo hinfo = extract_header_info(header);
@@ -600,10 +731,16 @@ void exr_write_with_windows(
     }
 
     std::string out_path(path.data(), path.size());
+    std::ofstream ofs(utf8_to_fs_path(out_path), std::ios::binary | std::ios::trunc);
+    if (!ofs.is_open()) {
+        throw std::runtime_error("Unable to open EXR for write: " + out_path);
+    }
+    Imf::StdOFStream ostream(ofs, out_path.c_str());
+
     if (params.generate_mipmaps) {
         const unsigned int tile_sz = params.tile_size > 0 ? params.tile_size : 64;
         header.setTileDescription(Imf::TileDescription(tile_sz, tile_sz, Imf::MIPMAP_LEVELS, Imf::ROUND_DOWN));
-        Imf::TiledOutputFile out(out_path.c_str(), header);
+        Imf::TiledOutputFile out(ostream, header);
 
         std::vector<float> cur_f32(pixels.begin(), pixels.end());
         int cur_w = w;
@@ -666,11 +803,11 @@ void exr_write_with_windows(
         }
     } else if (params.tile_size > 0) {
         header.setTileDescription(Imf::TileDescription(params.tile_size, params.tile_size, Imf::ONE_LEVEL));
-        Imf::TiledOutputFile out(out_path.c_str(), header);
+        Imf::TiledOutputFile out(ostream, header);
         out.setFrameBuffer(fb);
         out.writeTiles(0, out.numXTiles() - 1, 0, out.numYTiles() - 1);
     } else {
-        Imf::OutputFile out(out_path.c_str(), header);
+        Imf::OutputFile out(ostream, header);
         out.setFrameBuffer(fb);
         out.writePixels(h);
     }

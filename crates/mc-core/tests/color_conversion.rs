@@ -4,9 +4,16 @@ use std::process::Command;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
-use mc_core::color_detection::{detect_colorspace_with_hint, ImageHeaderHint};
-use mc_core::image_converter::{apply_colorspace_transform, convert_sequence_to_video};
-use mc_core::settings::{ColorDetectionSettings, ImageConversionSettings, MetadataPolicy, ScalingMode};
+use mc_core::color_detection::{detect_colorspace, detect_colorspace_with_hint, ImageHeaderHint};
+use mc_core::image_converter::{
+    apply_colorspace_transform, apply_colorspace_transform_with_view, convert_image_file,
+    convert_sequence_to_video,
+};
+use mc_core::settings::{
+    BitDepth, ColorDetectionSettings, ImageConversionSettings, ImageFormat, MetadataPolicy,
+    OcioProfile, ScalingMode, SequenceRangeMode, VideoConversionSettings,
+};
+use mc_core::video_converter::{resolve_clip_window, MediaInfo};
 use mc_native::{write_exr, ExrCompression, ExrWriteOptions, OcioConfig};
 use tempfile::TempDir;
 
@@ -229,4 +236,102 @@ fn mp4_matches_ocio_rgb_and_signals_bt709_limited_encoding() {
             }
         }
     }
+}
+
+#[test]
+fn aces_2_0_profile_default_and_explicit_view_transform() {
+    assert_eq!(OcioProfile::default(), OcioProfile::Aces20Cg);
+    let cfg_cg = OcioProfile::Aces20Cg.load_config("").unwrap();
+    let cfg_studio = OcioProfile::Aces20Studio.load_config("").unwrap();
+    assert!(cfg_cg.displays().iter().any(|d| d == "sRGB - Display"));
+    assert!(cfg_studio.all_colorspace_names().len() > cfg_cg.all_colorspace_names().len());
+
+    let mut px_default = [0.18f32, 0.18, 0.18];
+    apply_colorspace_transform_with_view(
+        Some(&cfg_cg),
+        &mut px_default,
+        3,
+        "ACEScg",
+        "sRGB - Display",
+        "",
+    )
+    .unwrap();
+    assert!(px_default[0] > 0.28 && px_default[0] < 0.60);
+}
+
+#[test]
+fn custom_suffix_map_accepts_colon_and_equals_and_emissive_not_raw() {
+    let mut cfg = ColorDetectionSettings::default();
+    cfg.custom_suffix_map_8 = "_col:sRGB - Texture, _alb=Linear Rec.709 (sRGB)".into();
+    let d1 = detect_colorspace(Path::new("prop_col.png"), &HashMap::new(), &cfg, false);
+    let d2 = detect_colorspace(Path::new("prop_alb.png"), &HashMap::new(), &cfg, false);
+    assert_eq!(d1.colorspace, "sRGB - Texture");
+    assert_eq!(d2.colorspace, "Linear Rec.709 (sRGB)");
+
+    // Emissive maps contain color data and should not be forced to Raw
+    let d_em = detect_colorspace(Path::new("neon_emissive.png"), &HashMap::new(), &cfg, false);
+    assert_eq!(d_em.colorspace, "sRGB - Texture");
+}
+
+#[test]
+fn utf8_and_dotted_stem_conversion_does_not_panic() {
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("rendu_étoile.v01_ACEScg.exr");
+    let pixels = vec![0.18f32; 16 * 16 * 3];
+    write_exr(
+        &src,
+        16,
+        16,
+        3,
+        &pixels,
+        &ExrWriteOptions {
+            compression: ExrCompression::Zip,
+            half_float: true,
+            dwa_level: 45.0,
+            tile_size: 0,
+            generate_mipmaps: false,
+            colorspace: Some("ACEScg".into()),
+        },
+    )
+    .unwrap();
+
+    let mut settings = ImageConversionSettings::default();
+    settings.output_dir = dir.path().to_string_lossy().into();
+    settings.format = ImageFormat::Png;
+    settings.bit_depth = BitDepth::U8;
+    settings.output_colorspace = "sRGB - Display".into();
+    let ocio = OcioProfile::Aces20Cg.load_config("").unwrap();
+    let res = convert_image_file(&src, &settings, Some(&ocio), &AtomicBool::new(false), |_, _| {});
+    assert!(res.success, "conversion failed: {:?}", res.error);
+    assert!(res.output_path.unwrap().is_file());
+}
+
+#[test]
+fn frame_range_is_decoupled_from_sequence_start_frame() {
+    let info = MediaInfo {
+        duration: 10.0,
+        fps: 24.0,
+        width: 1920,
+        height: 1080,
+        has_audio: false,
+        ..MediaInfo::default()
+    };
+    let mut s = VideoConversionSettings::default();
+    s.sequence_range_mode = SequenceRangeMode::FrameRange;
+    s.sequence_start_frame = 1001; // output numbering offset
+    s.range_start_frame = 1; // 1-based clip start
+    s.range_end_frame = 24; // 1-based clip end
+    let w1 = resolve_clip_window(&s, &info).unwrap();
+    assert!((w1.start_time - 0.0).abs() < 1e-4);
+    assert!((w1.duration - 1.0).abs() < 1e-4);
+    assert_eq!(w1.start_number, 1001);
+    assert_eq!(w1.frame_count, 24);
+
+    s.range_start_frame = 25;
+    s.range_end_frame = 48;
+    let w2 = resolve_clip_window(&s, &info).unwrap();
+    assert!((w2.start_time - 1.0).abs() < 1e-4);
+    assert!((w2.duration - 1.0).abs() < 1e-4);
+    assert_eq!(w2.start_number, 1001);
+    assert_eq!(w2.frame_count, 24);
 }

@@ -145,7 +145,6 @@ pub fn resolve_clip_window(settings: &VideoConversionSettings, info: &MediaInfo)
     };
 
     let start_number = settings.sequence_start_frame.max(1);
-    let end_number = settings.sequence_end_frame;
 
     match settings.sequence_range_mode {
         SequenceRangeMode::TimeRange => {
@@ -168,13 +167,21 @@ pub fn resolve_clip_window(settings: &VideoConversionSettings, info: &MediaInfo)
             })
         }
         SequenceRangeMode::FrameRange => {
-            if end_number < start_number {
+            let r_start = settings.range_start_frame.max(1);
+            let r_end = settings.range_end_frame;
+            if r_end < r_start {
                 return Err(anyhow!("Clip frame range is invalid (End Frame must be >= Start Frame)."));
             }
-            let mut frame_count = end_number - start_number + 1;
-            let start_t = ((start_number - 1) as f64 / output_fps).max(0.0);
+            let mut frame_count = r_end - r_start + 1;
+            let start_t = ((r_start - 1) as f64 / output_fps).max(0.0);
             let mut duration = frame_count as f64 / output_fps;
             if info.duration > 0.0 {
+                if start_t >= info.duration {
+                    return Err(anyhow!(
+                        "Start frame {r_start} ({start_t:.2}s) exceeds clip duration ({:.2}s).",
+                        info.duration
+                    ));
+                }
                 duration = duration.min((info.duration - start_t).max(0.0));
                 frame_count = (duration * output_fps).round().max(1.0) as u32;
             }
@@ -438,6 +445,14 @@ pub fn convert_video_file(
     };
 
     let mut args = vec!["-y".to_string()];
+    let selected_codec = if !is_audio {
+        codec_id(&settings.codec, &settings.hw_accel)
+    } else {
+        ""
+    };
+    if selected_codec.contains("vaapi") {
+        args.extend(["-vaapi_device".into(), "/dev/dri/renderD128".into()]);
+    }
     if clip.start_time > 0.0 {
         args.push("-ss".into());
         args.push(format!("{:.6}", clip.start_time));
@@ -547,16 +562,20 @@ pub fn convert_video_file(
             }
         }
 
+        let mut vf_parts: Vec<String> = Vec::new();
         if let Some((w, h)) = resolve_named_resolution(
             &settings.resolution,
             settings.custom_width,
             settings.custom_height,
         ) {
             let pad_c = normalize_pad_color(&settings.pad_color);
-            args.extend([
-                "-vf".into(),
-                build_video_scale_filter(w, h, settings.scaling_mode, &pad_c),
-            ]);
+            vf_parts.push(build_video_scale_filter(w, h, settings.scaling_mode, &pad_c));
+        }
+        if codec.contains("vaapi") {
+            vf_parts.push("format=nv12,hwupload".to_string());
+        }
+        if !vf_parts.is_empty() {
+            args.extend(["-vf".into(), vf_parts.join(",")]);
         }
 
         if settings.fps != "Original" {
@@ -631,11 +650,21 @@ pub fn convert_video_file(
             p1_args.push(args[i].clone());
             i += 1;
         }
+        let is_x265 = selected_codec == "libx265";
+        if is_x265 {
+            p1_args.extend([
+                "-x265-params".into(),
+                format!("pass=1:stats={passlog_str}.log"),
+            ]);
+        } else {
+            p1_args.extend([
+                "-pass".into(),
+                "1".into(),
+                "-passlogfile".into(),
+                passlog_str.clone(),
+            ]);
+        }
         p1_args.extend([
-            "-pass".into(),
-            "1".into(),
-            "-passlogfile".into(),
-            passlog_str.clone(),
             "-an".into(),
             "-f".into(),
             "null".into(),
@@ -659,12 +688,19 @@ pub fn convert_video_file(
         }
 
         // Pass 2: final encode with audio & metadata
-        args.extend([
-            "-pass".into(),
-            "2".into(),
-            "-passlogfile".into(),
-            passlog_str,
-        ]);
+        if is_x265 {
+            args.extend([
+                "-x265-params".into(),
+                format!("pass=2:stats={passlog_str}.log"),
+            ]);
+        } else {
+            args.extend([
+                "-pass".into(),
+                "2".into(),
+                "-passlogfile".into(),
+                passlog_str,
+            ]);
+        }
         match settings.metadata_policy {
             MetadataPolicy::Strip => args.extend([
                 "-map_metadata".into(),
@@ -764,6 +800,7 @@ pub struct NativeExrExtractOptions<'a> {
     pub output_pattern: &'a Path,
     pub start_time: f64,
     pub duration: f64,
+    pub output_fps: f64,
     pub start_number: u32,
     pub max_frames: u32,
     pub width: u32,
@@ -771,8 +808,9 @@ pub struct NativeExrExtractOptions<'a> {
     pub vf: Option<String>,
     pub passthrough_fps: bool,
     pub compression: ExrCompression,
+    pub dwa_level: f32,
     pub target_colorspace: &'a str,
-    pub ocio_config_path: Option<&'a Path>,
+    pub ocio_spec: Option<&'a str>,
 }
 
 /// Decode video frames via FFmpeg (`rawvideo rgb48le`) and encode EXR frames in parallel
@@ -791,12 +829,16 @@ pub fn extract_video_to_native_exr_sequence(
     let need_ocio = !clean_target.is_empty()
         && !clean_target.starts_with("Raw")
         && clean_target != "sRGB - Texture"
-        && clean_target != "sRGB - Display";
+        && clean_target != "sRGB Encoded Rec.709 (sRGB)";
 
     let processor: Option<Arc<CpuProcessor>> = if need_ocio {
-        let cfg = match opts.ocio_config_path {
-            Some(p) if p.is_file() => OcioConfig::from_file(p).map_err(|e| anyhow!("{e}"))?,
-            _ => OcioConfig::bundled_default().map_err(|e| anyhow!("{e}"))?,
+        let cfg = match opts.ocio_spec {
+            Some(spec) if !spec.trim().is_empty() => {
+                OcioConfig::from_spec(spec.trim()).map_err(|e| anyhow!("{e}"))?
+            }
+            _ => OcioConfig::aces_2_0_cg()
+                .or_else(|_| OcioConfig::bundled_default())
+                .map_err(|e| anyhow!("{e}"))?,
         };
         let proc = cfg
             .processor("sRGB - Texture", &clean_target)
@@ -809,7 +851,7 @@ pub fn extract_video_to_native_exr_sequence(
     let exr_opts = ExrWriteOptions {
         compression: opts.compression,
         half_float: true,
-        dwa_level: 45.0,
+        dwa_level: if opts.dwa_level > 0.0 { opts.dwa_level } else { 45.0 },
         tile_size: 0,
         generate_mipmaps: false,
         colorspace: if clean_target.is_empty() || clean_target.starts_with("Raw") {
@@ -871,7 +913,8 @@ pub fn extract_video_to_native_exr_sequence(
     let est_total = if opts.max_frames > 0 {
         opts.max_frames as f32
     } else if opts.duration > 0.0 {
-        (opts.duration * 24.0).max(1.0) as f32
+        let fps = if opts.output_fps > 0.0 { opts.output_fps } else { 24.0 };
+        (opts.duration * fps).max(1.0) as f32
     } else {
         0.0
     };
@@ -1047,12 +1090,16 @@ fn convert_video_to_sequence(
         } else {
             0.0
         };
+        let ocio_spec = settings
+            .ocio_profile
+            .effective_spec(&settings.ocio_config_path);
         let exr_extract_opts = NativeExrExtractOptions {
             ffmpeg_bin,
             input_path,
             output_pattern: &output_pattern,
             start_time: clip.start_time,
             duration: dur,
+            output_fps: clip.output_fps,
             start_number: clip.start_number,
             max_frames,
             width: out_w,
@@ -1064,8 +1111,9 @@ fn convert_video_to_sequence(
             },
             passthrough_fps: use_native_timing,
             compression: settings.sequence_exr_compression,
+            dwa_level: settings.sequence_exr_dwa_level,
             target_colorspace: &settings.sequence_colorspace,
-            ocio_config_path: None,
+            ocio_spec: ocio_spec.as_deref(),
         };
         return match extract_video_to_native_exr_sequence(&exr_extract_opts, cancel, &mut on_progress)
         {
